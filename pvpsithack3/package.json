@@ -1,0 +1,49 @@
+{
+  "name": "pvpsithack2",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
+    "@tailwindcss/vite": "^4.3.3",
+    "autoprefixer": "^10.6.1",
+    "canvas-confetti": "^1.9.4",
+    "katex": "^0.19.1",
+    "lucide-react": "^1.47.0",
+    "motion": "^15.0.1",
+    "pdfjs-dist": "^6.5.438",
+    "postcss": "^8.5.28",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "react-markdown": "^10.1.0",
+    "react-pdf": "^11.1.0",
+    "react-router-dom": "^7.18.7",
+    "recharts": "^3.11.3",
+    "rehype-katex": "^7.0.1",
+    "rehype-sanitize": "^6.0.0",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "tailwindcss": "^4.3.3",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^6.1.1",
+    "jsdom": "^31.0.1",
+    "oxlint": "^1.81.0",
+    "playwright-core": "^1.65.2",
+    "vite": "^8.3.0",
+    "vitest": "^5.1.2"
+  }
+}

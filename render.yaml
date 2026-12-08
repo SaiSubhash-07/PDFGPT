@@ -1,0 +1,57 @@
+# Render Blueprint for PDFGPT FastAPI + Hybrid RAG Backend
+# NOTE: Render Free web services do NOT support persistent disks.
+# Persistent SQLite, uploaded documents, FAISS/ChromaDB indexes, and Hugging Face cache on /var/data
+# require a paid Render instance with a mounted disk (Standard 2 GB RAM recommended due to ~720-770 MB RSS).
+
+services:
+  - type: web
+    name: pdfgpt-backend
+    runtime: python
+    rootDir: backend
+    plan: standard
+    healthCheckPath: /api/health
+    buildCommand: pip install --upgrade pip && pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+    startCommand: gunicorn -c gunicorn_conf.py app.main:app
+    disk:
+      name: pdfgpt-data
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: APP_ENV
+        value: production
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: DATA_DIR
+        value: /var/data
+      - key: HF_HOME
+        value: /var/data/hf_cache
+      - key: CORS_ORIGINS
+        sync: false
+      - key: APP_PUBLIC_ORIGIN
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_PRIMARY_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FAST_MODEL
+        value: openai/gpt-oss-20b
+      - key: EMBEDDING_MODEL
+        value: BAAI/bge-small-en-v1.5
+      - key: RERANKER_ENABLED
+        value: "false"
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: SMTP_SECURITY
+        value: starttls

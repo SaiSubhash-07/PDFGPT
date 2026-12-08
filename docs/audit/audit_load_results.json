@@ -1,0 +1,197 @@
+{
+  "hardware": {
+    "cpu_cores_logical": 12,
+    "platform": "win32",
+    "python_version": "3.12.10",
+    "workers": 1
+  },
+  "server_baseline_rss_mb": 123.9,
+  "rag_benchmark": {
+    "queries_evaluated": 10,
+    "precision_at_1": 0.7,
+    "recall_at_5": 0.8,
+    "mrr": 0.733,
+    "mean_retrieval_latency_ms": 55.61,
+    "p95_retrieval_latency_ms": 67.24,
+    "notes_only_abstention_ok": false,
+    "prompt_injection_blocked": true,
+    "misses_debug": [
+      {
+        "q": "Which lexical scoring method captures exact termin",
+        "status": 200,
+        "hits": 5,
+        "top_snippet": "| model_name | embedding_dim | context_tokens | speed_tps | recommended_role |\n| --- | --- | --- | -"
+      },
+      {
+        "q": "What are the pros and cons of Heading-Aware Parent",
+        "status": 200,
+        "hits": 5,
+        "top_snippet": "## 2. Breadth-First Search vs Depth-First Search\n- **Breadth-First Search (BFS)** uses a FIFO Queue "
+      }
+    ]
+  },
+  "load_matrix": [
+    {
+      "concurrency": 1,
+      "duration_s": 5.05,
+      "total_requests": 47,
+      "peak_active_requests": 1,
+      "rps": 9.3,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "avg_ms": 19.75,
+      "p50_ms": 16.01,
+      "p95_ms": 37.95,
+      "p99_ms": 57.61,
+      "api_p95_ms": 21.2,
+      "ai_stream_p95_ms": 53.28,
+      "server_rss_mb": 717.4,
+      "status_codes": {
+        "200": 47
+      }
+    },
+    {
+      "concurrency": 5,
+      "duration_s": 5.07,
+      "total_requests": 228,
+      "peak_active_requests": 5,
+      "rps": 44.97,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "avg_ms": 26.42,
+      "p50_ms": 21.15,
+      "p95_ms": 68.64,
+      "p99_ms": 86.47,
+      "api_p95_ms": 24.79,
+      "ai_stream_p95_ms": 85.04,
+      "server_rss_mb": 719.5,
+      "status_codes": {
+        "200": 228
+      }
+    },
+    {
+      "concurrency": 10,
+      "duration_s": 5.16,
+      "total_requests": 429,
+      "peak_active_requests": 10,
+      "rps": 83.08,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "avg_ms": 38.95,
+      "p50_ms": 23.34,
+      "p95_ms": 126.69,
+      "p99_ms": 238.2,
+      "api_p95_ms": 34.38,
+      "ai_stream_p95_ms": 224.53,
+      "server_rss_mb": 722.3,
+      "status_codes": {
+        "200": 429
+      }
+    },
+    {
+      "concurrency": 25,
+      "duration_s": 5.47,
+      "total_requests": 724,
+      "peak_active_requests": 25,
+      "rps": 132.33,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "avg_ms": 103.88,
+      "p50_ms": 35.04,
+      "p95_ms": 319.65,
+      "p99_ms": 1383.96,
+      "api_p95_ms": 76.66,
+      "ai_stream_p95_ms": 1092.61,
+      "server_rss_mb": 734.0,
+      "status_codes": {
+        "200": 724
+      }
+    },
+    {
+      "concurrency": 50,
+      "duration_s": 6.08,
+      "total_requests": 689,
+      "peak_active_requests": 50,
+      "rps": 113.36,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "avg_ms": 313.06,
+      "p50_ms": 60.42,
+      "p95_ms": 1685.1,
+      "p99_ms": 5135.09,
+      "api_p95_ms": 158.17,
+      "ai_stream_p95_ms": 3206.37,
+      "server_rss_mb": 751.2,
+      "status_codes": {
+        "200": 689
+      }
+    },
+    {
+      "concurrency": 100,
+      "duration_s": 6.55,
+      "total_requests": 360,
+      "peak_active_requests": 100,
+      "rps": 54.95,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "avg_ms": 1521.4,
+      "p50_ms": 1133.53,
+      "p95_ms": 4467.78,
+      "p99_ms": 6027.51,
+      "api_p95_ms": 402.74,
+      "ai_stream_p95_ms": 4468.09,
+      "server_rss_mb": 769.1,
+      "status_codes": {
+        "200": 360
+      }
+    }
+  ],
+  "spike_recovery": {
+    "concurrency": 5,
+    "duration_s": 4.1,
+    "total_requests": 136,
+    "peak_active_requests": 5,
+    "rps": 33.18,
+    "errors": 0,
+    "error_rate_pct": 0.0,
+    "avg_ms": 67.24,
+    "p50_ms": 61.18,
+    "p95_ms": 140.3,
+    "p99_ms": 152.88,
+    "api_p95_ms": 94.85,
+    "ai_stream_p95_ms": 149.66,
+    "server_rss_mb": 769.6,
+    "status_codes": {
+      "200": 136
+    }
+  },
+  "live_groq_probe": {
+    "skipped": false,
+    "live_queries": 3,
+    "mean_ttft_ms": 2248.6,
+    "mean_total_ms": 2813.7,
+    "max_total_ms": 3565.6,
+    "queries": [
+      {
+        "ttft_ms": 2187.2,
+        "total_ms": 3565.6,
+        "model": null,
+        "provider": null
+      },
+      {
+        "ttft_ms": 2926.0,
+        "total_ms": 3130.7,
+        "model": null,
+        "provider": null
+      },
+      {
+        "ttft_ms": 1632.5,
+        "total_ms": 1744.7,
+        "model": null,
+        "provider": null
+      }
+    ]
+  },
+  "server_after_indexing_rss_mb": 715.4,
+  "server_final_rss_mb": 769.6
+}

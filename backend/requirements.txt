@@ -1,0 +1,42 @@
+# Core Web & API
+fastapi==0.115.6
+uvicorn[standard]==0.56.0
+gunicorn==23.0.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-multipart==0.0.20
+sse-starlette==2.2.1
+python-dotenv==1.2.4
+httpx==0.29.0
+slowapi==0.1.9
+
+# Database & Migrations
+sqlalchemy==2.0.36
+alembic==1.14.0
+
+# Security & Auth
+bcrypt==5.1.0
+PyJWT==2.10.1
+
+# AI & Groq
+groq==0.15.0
+
+# Embeddings, Vector Search & Hybrid Retrieval
+sentence-transformers==6.3.0
+faiss-cpu==1.16.1
+chromadb==1.5.9
+rank-bm25==0.2.2
+numpy==2.5.5
+
+# Document Processing & OCR
+pymupdf==1.25.1
+pdfplumber==0.11.4
+python-docx==1.1.2
+python-pptx==1.0.2
+pandas==2.2.3
+pillow==11.0.0
+pytesseract==0.3.13
+
+# Testing
+pytest==8.3.4
+pytest-asyncio==0.25.0

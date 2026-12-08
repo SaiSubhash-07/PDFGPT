@@ -1,0 +1,42 @@
+# Environments & secrets (never commit credentials or student data)
+.env
+.env.*
+!.env.example
+!**/.env.example
+backend/.env
+backend/.env.*
+
+# Persistent runtime data & databases
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Python virtualenvs & caches
+backend/.venv/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Frontend dependencies & build outputs
+pvpsithack3/node_modules/
+pvpsithack3/dist/
+node_modules/
+dist/
+.vercel/
+
+# Legacy & local artifacts
+ragchatbot/
+test-results/
+playwright-report/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,391 @@
+import React from 'react';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { ThemeProvider } from '../context/ThemeContext';
+import { AuthProvider } from '../context/AuthContext';
+import { AuthPage } from '../pages/AuthPage';
+import { ResponseRenderer } from '../components/chat/ResponseRenderer';
+import { EvidenceToolbar } from '../components/chat/EvidenceToolbar';
+import { ALL_NAV_ITEMS, GlassNavigation, NAV_GROUPS } from '../components/liquid/GlassNavigation';
+import { LiquidWaveButton } from '../components/liquid/LiquidWaveButton';
+import { StudioHeroIllustration } from '../components/liquid/StudioHeroIllustration';
+import { KnowledgeGraph2DFallback } from '../components/three/KnowledgeUniverse3D';
+import { ProgressRing } from '../components/spatial/SpatialPrimitives';
+import { OverviewPage } from '../pages/OverviewPage';
+import { QuizStudioPage } from '../pages/QuizStudioPage';
+import { FlashcardsPage } from '../pages/FlashcardsPage';
+import { SettingsPage } from '../pages/PersonalPages';
+
+beforeEach(() => {
+  global.fetch = vi.fn(() =>
+    Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: () => Promise.resolve({ status: 'healthy', groq_configured: false }),
+    })
+  );
+  if (!Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = vi.fn();
+  }
+});
+
+describe('PDFGPT — Warm Editorial Research Studio Frontend', () => {
+  it('renders Editorial AuthPage with Beyond Pages heading, subtitle, password visibility toggle, and Create Account', async () => {
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <AuthPage />
+        </AuthProvider>
+      </ThemeProvider>
+    );
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/Beyond Pages\./i);
+    expect(screen.getAllByText(/Beyond Pages\. Beyond Possibilities\./i).length).toBeGreaterThanOrEqual(1);
+
+    const pwdInput = screen.getByLabelText('Password');
+    expect(pwdInput).toHaveAttribute('type', 'password');
+    fireEvent.click(screen.getByRole('button', { name: /Show password/i }));
+    expect(pwdInput).toHaveAttribute('type', 'text');
+
+    fireEvent.click(screen.getByRole('button', { name: /Create Account/i }));
+    expect(screen.getByPlaceholderText('Alex Rivera')).toBeInTheDocument();
+
+    // Switch back to Sign In and verify Forgot Password + Reset confirmation UI
+    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+    fireEvent.click(screen.getByRole('button', { name: /Forgot password\?/i }));
+    expect(screen.getByRole('button', { name: /Send Reset Link/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Have a reset token\?/i }));
+    expect(screen.getByPlaceholderText('Paste token from reset email')).toBeInTheDocument();
+  });
+
+  it('renders SmookyDev 7-wave LiquidWaveButton CTA, StudioHeroIllustration, and ProgressRing', () => {
+    const onClick = vi.fn();
+    render(
+      <ThemeProvider>
+        <LiquidWaveButton onClick={onClick}>Generate Quiz</LiquidWaveButton>
+        <StudioHeroIllustration variant="flashcards" forceCss />
+        <ProgressRing value={84} label="Mastery" />
+      </ThemeProvider>
+    );
+    const btn = screen.getByRole('button', { name: 'Generate Quiz' });
+    expect(btn).toHaveClass('uiverse-stingray-btn');
+    expect(btn.querySelectorAll('.uiverse-wave-layer')).toHaveLength(7);
+
+    fireEvent.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('DECK')).toBeInTheDocument();
+    expect(screen.getByText('84')).toBeInTheDocument();
+  });
+
+  it('renders ResponseRenderer with GFM table, code copy, clickable citation, and XSS safety', () => {
+    const onCitationClick = vi.fn();
+    const citations = [
+      { id: 'c1', document_id: 'doc-1', document_title: 'RAG Notes', page_number: 2, snippet: 'RRF formula k=60' },
+    ];
+    const { container } = render(
+      <ResponseRenderer
+        content={'| Metric | Value |\n| --- | --- |\n| k | 60 |\n\n[ \\text{RRF}(d) = \\sum_{i} \\frac{1}{60 + r_i(d)} ]\n\nHybrid retrieval uses RRF [Source 1]. <script>window.hacked=true</script>'}
+        citations={citations}
+        onCitationClick={onCitationClick}
+      />
+    );
+    expect(screen.getByText('Metric')).toBeInTheDocument();
+    expect(container.querySelector('.katex')).not.toBeNull();
+    const btn = screen.getByRole('button', { name: /Source 1/i });
+    fireEvent.click(btn);
+    expect(onCitationClick).toHaveBeenCalledWith(citations[0], 0);
+    expect(window.hacked).toBeUndefined();
+  });
+
+  it('toggles Source Evidence toolbar cleanly between collapsed rail and expanded passage inspector', () => {
+    const citations = [
+      { id: 'c1', document_id: 'doc-1', document_title: 'RAG Notes', page_number: 4, snippet: 'BM25 lexical ranker details' },
+    ];
+    function Wrapper() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <EvidenceToolbar
+          open={open}
+          onToggle={setOpen}
+          citations={citations}
+          selectedKey="c1"
+          onSelectKey={vi.fn()}
+          onInspectDocument={vi.fn()}
+        />
+      );
+    }
+    render(<Wrapper />);
+    fireEvent.click(screen.getByRole('button', { name: /Open Evidence/i }));
+    expect(screen.getAllByText(/Source Evidence \(1\)/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/BM25 lexical ranker details/i).length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Collapse Evidence/i })[0]);
+    expect(screen.queryByText(/BM25 lexical ranker details/i)).not.toBeInTheDocument();
+  });
+
+  it('renders compact grouped GlassNavigation with standalone Overview, 5 accordion groups, single-open rule, auto-expand, and collapsed popover', async () => {
+    localStorage.removeItem('workshopai_nav_expanded_group');
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <GlassNavigation collapsed={false} setCollapsed={vi.fn()} mobileOpen={false} setMobileOpen={vi.fn()} />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByRole('link', { name: 'Overview' })).toBeInTheDocument();
+    expect(NAV_GROUPS).toHaveLength(5);
+    expect(ALL_NAV_ITEMS).toHaveLength(16);
+
+    const workspaceBtn = screen.getByRole('button', { name: 'Workspace' });
+    const learningBtn = screen.getByRole('button', { name: 'Learning Tools' });
+    expect(workspaceBtn).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(workspaceBtn);
+    expect(workspaceBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(localStorage.getItem('workshopai_nav_expanded_group')).toBe('workspace');
+
+    // Single-open accordion: opening Learning Tools closes Workspace automatically
+    fireEvent.click(learningBtn);
+    expect(learningBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(workspaceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(localStorage.getItem('workshopai_nav_expanded_group')).toBe('learning');
+    unmount();
+
+    // Auto-expand active group on /visual-lab and persist in localStorage
+    const { unmount: unmountLab } = render(
+      <MemoryRouter initialEntries={['/visual-lab']}>
+        <GlassNavigation collapsed={false} setCollapsed={vi.fn()} mobileOpen={false} setMobileOpen={vi.fn()} />
+      </MemoryRouter>
+    );
+    expect(screen.getByRole('button', { name: 'Visual Labs' })).toHaveAttribute('aria-expanded', 'true');
+    unmountLab();
+
+    // Icon-only collapsed mode opens floating popover submenu
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <GlassNavigation collapsed={true} setCollapsed={vi.fn()} mobileOpen={false} setMobileOpen={vi.fn()} />
+      </MemoryRouter>
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Visual Labs' }));
+    await waitFor(() => expect(screen.getByRole('dialog', { name: 'Visual Labs menu' })).toBeInTheDocument());
+    expect(screen.getByRole('link', { name: 'Mind Maps' })).toBeInTheDocument();
+  });
+
+  it('renders clean OverviewPage without embedded AI Assistant and with all telemetry sections', async () => {
+    localStorage.setItem('workshopnotes_token', 'test-token');
+    global.fetch = vi.fn((url) => {
+      const path = String(url);
+      let body = { status: 'healthy', groq_configured: true, groq_primary_model: 'openai/gpt-oss-120b' };
+      if (path.includes('/auth/me')) {
+        body = { id: 'u1', full_name: 'Elena Vance', email: 'elena@example.com', knowledge_level: 'intermediate' };
+      } else if (path.includes('/analytics/overview')) {
+        body = {
+          counts: { ready_documents: 2, total_pages: 14, conversations: 3, quiz_attempts: 2, quizzes: 2, due_flashcards: 4, flashcards: 12, notebooks: 1, topics_tracked: 5 },
+          streak_days: 3,
+          today_study_minutes: 30,
+          daily_goal_minutes: 45,
+          goal_completion_pct: 67,
+          avg_quiz_score: 74,
+          strong_topics: [{ topic: 'Hybrid RAG' }],
+          weak_topics: [{ topic: 'Workshop Lab Exercises & Rules', subject: 'Workshop', mastery_score: 45, attempts: 4 }],
+          recent_conversations: [{ id: 'c1', title: 'RRF Notes', mode: 'quick_answer' }],
+        };
+      } else if (path.includes('/documents')) {
+        body = {
+          items: [{ id: 'd1', title: 'Workshop Lab Rules.pdf', file_ext: '.pdf', page_count: 8, chunk_count: 24, subject: 'Workshop', status: 'ready' }],
+        };
+      } else if (path.includes('/study-plans')) {
+        body = {
+          items: [{ title: '7-Day Recovery', daily_minutes: 45, target_days: 7, plan: { days: [{ day: 1, focus_topic: 'Workshop Lab Exercises & Rules', tasks: [{ title: 'Drill', minutes: 20 }], total_minutes: 45 }] } }],
+        };
+      }
+      return Promise.resolve({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve(body),
+      });
+    });
+
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <MemoryRouter>
+            <OverviewPage />
+          </MemoryRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1, name: /Learning Overview/i })).toBeInTheDocument());
+    expect(screen.getByText('Indexed passages')).toBeInTheDocument();
+    expect(screen.getByText('Completed sessions')).toBeInTheDocument();
+    expect(screen.getByText('Mastered topics')).toBeInTheDocument();
+    expect(screen.getByText('Study streak')).toBeInTheDocument();
+    expect(screen.getByText('Recent handouts')).toBeInTheDocument();
+    expect(screen.getByText('Continue learning')).toBeInTheDocument();
+    expect(screen.getByText('Guided recovery')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Learning Studios/i })).toBeInTheDocument();
+    // Verify embedded AI Assistant input and model label were removed cleanly
+    expect(screen.queryByPlaceholderText(/Ask a question/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('Voice Tutor')).not.toBeInTheDocument();
+    expect(screen.queryByText(/openai\/gpt-oss-120b/i)).not.toBeInTheDocument();
+    localStorage.removeItem('workshopnotes_token');
+  });
+
+  it('verifies QuizStudioPage, FlashcardsPage custom quantity presets, 3D card flip, and 2D graph fallback', async () => {
+    const onSelect = vi.fn();
+    const { unmount: unmountGraph } = render(
+      <KnowledgeGraph2DFallback
+        nodes={[
+          { id: 'n1', label: 'RAG Architecture', node_type: 'document', learning_status: {} },
+          { id: 'n2', label: 'Reciprocal Rank Fusion', node_type: 'concept', learning_status: { is_weak: true } },
+        ]}
+        edges={[{ id: 'e1', source: 'n1', target: 'n2', relationship: 'contains' }]}
+        selectedId="n1"
+        onSelect={onSelect}
+      />
+    );
+    fireEvent.click(screen.getByText('Reciprocal Rank Fusion').closest('g'));
+    expect(onSelect).toHaveBeenCalled();
+    unmountGraph();
+
+    localStorage.setItem('workshopnotes_token', 'test-token');
+    global.fetch = vi.fn((url) => {
+      const path = String(url);
+      let body = { items: [] };
+      if (path.includes('/documents')) {
+        body = { items: [{ id: 'd1', title: 'RAG Notes', status: 'ready' }] };
+      } else if (path.includes('/flashcards')) {
+        body = {
+          items: [
+            { id: 'f1', front: 'What is RRF?', back: 'Reciprocal Rank Fusion', difficulty: 'medium', deck_name: 'Workshop', topic: 'RAG', interval_days: 1, ease_factor: 2.5 },
+          ],
+          decks: ['Workshop'],
+        };
+      }
+      return Promise.resolve({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve(body),
+      });
+    });
+
+    render(
+      <ThemeProvider>
+        <MemoryRouter>
+          <QuizStudioPage />
+          <FlashcardsPage />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('Configure Assessment')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: '10' }));
+    expect(screen.getByLabelText('Questions')).toHaveValue(10);
+    fireEvent.click(screen.getByRole('button', { name: '25m' }));
+    expect(screen.getByLabelText('Duration (min)')).toHaveValue(25);
+
+    await waitFor(() => expect(screen.getByText('What is RRF?')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: '12' }));
+    expect(screen.getByLabelText('Card Count')).toHaveValue(12);
+    fireEvent.click(screen.getByRole('button', { name: /Flip flashcard/i }));
+    expect(screen.getByText('Reciprocal Rank Fusion')).toBeInTheDocument();
+    localStorage.removeItem('workshopnotes_token');
+  });
+
+  it('verifies refined FlashcardsPage sequential Previous/Next navigation, keyboard shortcuts, flip reset, zero review calls, and Settings-only model label', async () => {
+    localStorage.setItem('workshopnotes_token', 'test-token');
+    const reviewCalls = [];
+    const deck = [
+      { id: 'c1', front: 'Question One?', back: 'Answer One!', difficulty: 'easy', deck_name: 'Core', topic: 'Basics', interval_days: 3, ease_factor: 2.5 },
+      { id: 'c2', front: 'Question Two?', back: 'Answer Two!', difficulty: 'medium', deck_name: 'Core', topic: 'Search', interval_days: 6, ease_factor: 2.6 },
+      { id: 'c3', front: 'Question Three?', back: 'Answer Three!', difficulty: 'hard', deck_name: 'Core', topic: 'Graphs', interval_days: 10, ease_factor: 2.7 },
+    ];
+    global.fetch = vi.fn((url) => {
+      const path = String(url);
+      let body = { items: [] };
+      if (path.includes('/review')) reviewCalls.push(path);
+      if (path.includes('/health')) {
+        body = { status: 'healthy', groq_configured: true, groq_primary_model: 'openai/gpt-oss-120b' };
+      } else if (path.includes('/auth/me')) {
+        body = { id: 'u1', full_name: 'Elena Vance', email: 'elena@example.com', knowledge_level: 'intermediate', daily_study_minutes: 45 };
+      } else if (path.includes('/documents')) {
+        body = { items: [{ id: 'd1', title: 'RAG Notes', status: 'ready' }] };
+      } else if (path.includes('/flashcards')) {
+        body = { items: deck, decks: ['Core'] };
+      }
+      return Promise.resolve({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve(body),
+      });
+    });
+
+    const { unmount } = render(
+      <ThemeProvider>
+        <MemoryRouter>
+          <FlashcardsPage />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('Question One?')).toBeInTheDocument());
+    expect(screen.getByText('1 / 3')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1');
+
+    // Removed SM-2 rating buttons and Interval/Ease scheduling metadata
+    expect(screen.queryByRole('button', { name: /Again/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Hard$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Good$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Easy$/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Interval:/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Ease:/i)).not.toBeInTheDocument();
+
+    const prevBtn = screen.getByRole('button', { name: 'Previous flashcard' });
+    const nextBtn = screen.getByRole('button', { name: 'Next flashcard' });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).not.toBeDisabled();
+
+    // Flip current card via Space keyboard shortcut
+    fireEvent.keyDown(window, { code: 'Space', key: ' ' });
+    expect(screen.getByLabelText('Flip flashcard').querySelector('.flashcard-inner')).toHaveClass('is-flipped');
+
+    // Click Next -> resets flip & moves cleanly to card 2
+    fireEvent.click(nextBtn);
+    await waitFor(() => expect(screen.getByText('2 / 3')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Question Two?')).toBeInTheDocument());
+    const cardTwoEl = screen.getByText('Question Two?').closest('[aria-label="Flip flashcard"]');
+    expect(cardTwoEl.querySelector('.flashcard-inner')).not.toHaveClass('is-flipped');
+    expect(prevBtn).not.toBeDisabled();
+
+    // Rapid Next clicks beyond end stop at 3 / 3 without wrapping
+    fireEvent.click(nextBtn);
+    fireEvent.click(nextBtn);
+    await waitFor(() => expect(screen.getByText('3 / 3')).toBeInTheDocument());
+    expect(nextBtn).toBeDisabled();
+    expect(screen.getByText('Question Three?')).toBeInTheDocument();
+
+    // Keyboard shortcuts: Left Arrow moves back; ignored while editing Deck Name input
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    await waitFor(() => expect(screen.getByText('2 / 3')).toBeInTheDocument());
+    const deckInput = screen.getByDisplayValue('Workshop Revision');
+    deckInput.focus();
+    fireEvent.keyDown(deckInput, { key: 'ArrowRight' });
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    expect(reviewCalls).toHaveLength(0);
+    unmount();
+
+    // SettingsPage displays groq_primary_model explicitly
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <MemoryRouter>
+            <SettingsPage />
+          </MemoryRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    );
+    await waitFor(() => expect(screen.getByText(/openai\/gpt-oss-120b/i)).toBeInTheDocument());
+    localStorage.removeItem('workshopnotes_token');
+  });
+});
