@@ -523,7 +523,7 @@ export function OverviewPage() {
           <div>
             <h2 className="font-display font-bold text-xl text-[var(--ink)]">Recent handouts</h2>
             <p className="text-xs text-[var(--ink-secondary)]">
-              Citation-ready course materials indexed across FAISS & ChromaDB
+              Citation-ready course materials indexed across FAISS + BM25
             </p>
           </div>
           <div className="flex items-center gap-2">

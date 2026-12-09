@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiRequest, getAuthToken, setAuthToken } from '../api/client';
+import { apiRequest, getAuthToken, setAuthToken, subscribeNetworkRecovery } from '../api/client';
 
 const AuthContext = createContext(null);
 
@@ -44,7 +44,18 @@ export function AuthProvider({ children }) {
     refreshHealth();
     const onUnauthorized = () => setUser(null);
     window.addEventListener('workshopnotes:unauthorized', onUnauthorized);
-    return () => window.removeEventListener('workshopnotes:unauthorized', onUnauthorized);
+    const unsubRecovery = subscribeNetworkRecovery({
+      onRecover: () => {
+        if (getAuthToken()) {
+          void refreshProfile();
+        }
+        void refreshHealth();
+      },
+    });
+    return () => {
+      window.removeEventListener('workshopnotes:unauthorized', onUnauthorized);
+      unsubRecovery();
+    };
   }, [refreshProfile, refreshHealth]);
 
   const login = async (email, password) => {

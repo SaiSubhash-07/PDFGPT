@@ -16,6 +16,7 @@ import { OverviewPage } from '../pages/OverviewPage';
 import { QuizStudioPage } from '../pages/QuizStudioPage';
 import { FlashcardsPage } from '../pages/FlashcardsPage';
 import { SettingsPage } from '../pages/PersonalPages';
+import { DocumentsPage } from '../pages/DocumentsPage';
 
 beforeEach(() => {
   global.fetch = vi.fn(() =>
@@ -431,5 +432,160 @@ describe('PDFGPT — Warm Editorial Research Studio Frontend', () => {
     await apiRequest('/documents/upload', { method: 'POST', body: fd });
     const [, initArg] = global.fetch.mock.calls[0];
     expect(initArg.headers.has('Content-Type')).toBe(false);
+  });
+
+  it('apiRequest omits Content-Type on GET, retries safe GETs without clearing JWT, never blindly retries POST, and clears token only on 401', async () => {
+    const { apiRequest, getApiDiagnostics, setAuthToken, getAuthToken } = await import('../api/client');
+    setAuthToken('jwt-secret-should-not-clear-on-transient');
+
+    // GET request must NOT attach Content-Type: application/json, and recovers via bounded retry
+    global.fetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve({ items: [{ id: 'd1' }] }),
+      });
+
+    const docs = await apiRequest('/documents', { retryBaseDelayMs: 5 });
+    expect(docs.items).toHaveLength(1);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(global.fetch.mock.calls[0][1].headers.has('Content-Type')).toBe(false);
+    expect(getAuthToken()).toBe('jwt-secret-should-not-clear-on-transient');
+
+    // Non-idempotent POST must NEVER blindly retry on network failure
+    global.fetch = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(
+      apiRequest('/documents/upload', { method: 'POST', body: new FormData(), retryBaseDelayMs: 5 })
+    ).rejects.toMatchObject({ category: 'NETWORK_OR_CORS', status: 0 });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(getAuthToken()).toBe('jwt-secret-should-not-clear-on-transient');
+
+    // Confirmed 401 clears token
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: () => Promise.resolve({ detail: 'Invalid token' }),
+    });
+    await expect(apiRequest('/auth/me')).rejects.toMatchObject({ status: 401, category: 'AUTH' });
+    expect(getAuthToken()).toBe('');
+
+    const diags = getApiDiagnostics();
+    expect(diags.length).toBeGreaterThanOrEqual(3);
+    expect(JSON.stringify(diags)).not.toContain('jwt-secret-should-not-clear-on-transient');
+  });
+
+  it('createSequentialPoller prevents overlapping executions, pauses while hidden, and resumes on visibility recovery', async () => {
+    const { createSequentialPoller } = await import('../api/client');
+
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    let runs = 0;
+
+    const poller = createSequentialPoller({
+      intervalMs: 15,
+      maxBackoffMs: 60,
+      runImmediately: true,
+      task: async () => {
+        runs += 1;
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        return true;
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 95));
+    expect(runs).toBeGreaterThanOrEqual(2);
+    expect(maxConcurrent).toBe(1);
+
+    // Pause when tab hidden, resume immediately on visibilitychange -> visible
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const pausedRuns = runs;
+    await new Promise((r) => setTimeout(r, 55));
+    expect(runs - pausedRuns).toBeLessThanOrEqual(1);
+
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(runs).toBeGreaterThan(pausedRuns));
+
+    poller.stop();
+  });
+
+  it('DocumentsPage clears stale connection error banner on recovery while preserving doc error_message', async () => {
+    localStorage.setItem('workshopnotes_token', 'tok-docs-recover');
+    let failNextDocs = true;
+    global.fetch = vi.fn((url) => {
+      if (String(url).includes('/auth/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ user: { id: 'u1', full_name: 'Student', email: 's@example.com' } }),
+        });
+      }
+      if (String(url).includes('/documents')) {
+        if (failNextDocs) {
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () =>
+            Promise.resolve({
+              items: [
+                {
+                  id: 'd-fail',
+                  title: 'Corrupt Handout',
+                  subject: 'ML',
+                  file_ext: '.pdf',
+                  status: 'failed',
+                  error_message: 'Encrypted PDF cannot be indexed',
+                  page_count: 1,
+                  word_count: 0,
+                  chunk_count: 0,
+                },
+              ],
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve({ status: 'healthy' }),
+      });
+    });
+
+    // Offline at first fetch -> immediate error banner without waiting 3 backoff attempts
+    Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => false });
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <MemoryRouter>
+            <DocumentsPage />
+          </MemoryRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText(/appear to be offline/i)).toBeInTheDocument(), { timeout: 4000 });
+
+    // Connection recovers -> online event refreshes cleanly, removes stale connection banner, keeps doc error card
+    failNextDocs = false;
+    Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => true });
+    window.dispatchEvent(new Event('online'));
+
+    await waitFor(() => expect(screen.getByText('Corrupt Handout')).toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText(/appear to be offline/i)).not.toBeInTheDocument());
+    expect(screen.getByText('Encrypted PDF cannot be indexed')).toBeInTheDocument();
+    localStorage.removeItem('workshopnotes_token');
+    Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => true });
   });
 });

@@ -11,7 +11,7 @@ import {
   Sun,
   UploadCloud,
 } from 'lucide-react';
-import { apiRequest } from '../../api/client';
+import { apiRequest, createSequentialPoller } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { GlassDialog, GlassInput } from './LiquidGlassSurface';
@@ -48,20 +48,25 @@ export function StudioToolbar({ onOpenMobileMenu, onOpenPalette, onQuickUpload }
   const [pasting, setPasting] = useState(false);
   const [pasteErr, setPasteErr] = useState('');
 
-  const loadNotifications = async () => {
+  const loadNotifications = async (signal) => {
     try {
-      const data = await apiRequest('/notifications');
+      const data = await apiRequest('/notifications', { signal });
       setNotifications(data.items || []);
       setUnreadCount(data.unread_count || 0);
+      return true;
     } catch {
-      // ignore transient network failure
+      return false;
     }
   };
 
   useEffect(() => {
-    loadNotifications();
-    const id = setInterval(loadNotifications, 30000);
-    return () => clearInterval(id);
+    const poller = createSequentialPoller({
+      task: (signal) => loadNotifications(signal),
+      intervalMs: 30000,
+      maxBackoffMs: 60000,
+      runImmediately: true,
+    });
+    return () => poller.stop();
   }, []);
 
   const handleMarkAllRead = async () => {

@@ -15,6 +15,18 @@ export const API_BASE = resolveApiBase();
 export const IS_API_CONFIGURED = Boolean(API_BASE);
 
 const TOKEN_KEY = 'workshopnotes_token';
+const MAX_DIAGNOSTIC_ENTRIES = 60;
+const diagnosticLog = [];
+const inflightGetRequests = new Map();
+
+const TIMEOUT_PROFILES = {
+  health: 12000,
+  poll: 20000,
+  auth: 25000,
+  upload: 180000,
+  stream: 120000,
+  default: 45000,
+};
 
 export function getAuthToken() {
   return localStorage.getItem(TOKEN_KEY) || '';
@@ -26,6 +38,82 @@ export function setAuthToken(token) {
   } else {
     localStorage.removeItem(TOKEN_KEY);
   }
+}
+
+export function isBrowserOnline() {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
+export function getApiDiagnostics() {
+  return [...diagnosticLog];
+}
+
+function recordDiagnostic(entry) {
+  const cleanEntry = {
+    ts: new Date().toISOString(),
+    method: entry.method,
+    endpoint: entry.endpoint,
+    durationMs: Math.round(entry.durationMs || 0),
+    status: entry.status ?? 0,
+    retries: entry.retries || 0,
+    category: entry.category || 'OK',
+    online: isBrowserOnline(),
+  };
+  diagnosticLog.push(cleanEntry);
+  if (diagnosticLog.length > MAX_DIAGNOSTIC_ENTRIES) {
+    diagnosticLog.shift();
+  }
+  if (cleanEntry.category !== 'OK' && cleanEntry.category !== 'ABORTED') {
+    console.warn('[PDFGPT API]', cleanEntry);
+  } else if (import.meta.env.DEV) {
+    console.debug('[PDFGPT API]', cleanEntry);
+  }
+}
+
+function sanitizeEndpointForLog(path) {
+  const [pathname] = String(path || '').split('?');
+  return pathname || '/';
+}
+
+function resolveTimeoutMs(path, method, explicitTimeoutMs) {
+  if (Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return explicitTimeoutMs;
+  }
+  const cleanPath = sanitizeEndpointForLog(path);
+  if (cleanPath === '/health') return TIMEOUT_PROFILES.health;
+  if (cleanPath.startsWith('/auth/')) return TIMEOUT_PROFILES.auth;
+  if (cleanPath === '/documents/upload') return TIMEOUT_PROFILES.upload;
+  if (cleanPath === '/chat/stream') return TIMEOUT_PROFILES.stream;
+  if (method === 'GET' && (cleanPath === '/documents' || cleanPath === '/notifications')) {
+    return TIMEOUT_PROFILES.poll;
+  }
+  return TIMEOUT_PROFILES.default;
+}
+
+function isSafeRetryableMethod(method) {
+  const upper = String(method || 'GET').toUpperCase();
+  return upper === 'GET' || upper === 'HEAD';
+}
+
+function createApiError(message, { status = 0, category = 'HTTP_ERROR', retryAfterMs = 0, retryable = false } = {}) {
+  const err = new Error(message);
+  err.status = status;
+  err.category = category;
+  err.code = category;
+  err.retryAfterMs = retryAfterMs;
+  err.retryable = retryable;
+  err.isNetworkError = category === 'OFFLINE' || category === 'TIMEOUT' || category === 'NETWORK_OR_CORS' || category === 'GATEWAY';
+  return err;
+}
+
+function parseRetryAfterMs(res) {
+  const raw = res.headers?.get?.('retry-after');
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(8000, Math.max(300, Math.round(seconds * 1000)));
+  }
+  return 0;
 }
 
 function createCombinedSignal(externalSignal, timeoutMs) {
@@ -60,9 +148,52 @@ function createCombinedSignal(externalSignal, timeoutMs) {
   };
 }
 
+function sleepAbortable(ms, externalSignal, waitForOnline = false) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('Request aborted');
+      abortErr.name = 'AbortError';
+      abortErr.category = 'ABORTED';
+      reject(abortErr);
+      return;
+    }
+
+    let settled = false;
+    let timerId = null;
+
+    const finish = (cb, arg) => {
+      if (settled) return;
+      settled = true;
+      if (timerId !== null) clearTimeout(timerId);
+      if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+      if (waitForOnline && typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      cb(arg);
+    };
+
+    const onAbort = () => {
+      const abortErr = new Error('Request aborted');
+      abortErr.name = 'AbortError';
+      abortErr.category = 'ABORTED';
+      finish(reject, abortErr);
+    };
+
+    const onOnline = () => finish(resolve);
+
+    timerId = setTimeout(() => finish(resolve), ms);
+    if (externalSignal) externalSignal.addEventListener('abort', onAbort, { once: true });
+    if (waitForOnline && typeof window !== 'undefined' && !isBrowserOnline()) {
+      window.addEventListener('online', onOnline, { once: true });
+    }
+  });
+}
+
 async function buildApiError(res) {
   const status = res.status;
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const retryAfterMs = parseRetryAfterMs(res);
   let detail = '';
 
   if (contentType.includes('application/json')) {
@@ -83,50 +214,61 @@ async function buildApiError(res) {
         : `Unexpected HTML error page (${status}). Check VITE_API_BASE_URL configuration.`;
   }
 
+  let category = 'HTTP_ERROR';
+  let retryable = false;
+  if (status === 401) {
+    category = 'AUTH';
+  } else if (status === 429) {
+    category = 'RATE_LIMIT';
+    retryable = true;
+  } else if (status === 502 || status === 503 || status === 504) {
+    category = 'GATEWAY';
+    retryable = true;
+  }
+
   if (!detail) {
     if (status === 401) detail = 'Session expired or invalid. Please sign in again.';
     else if (status === 413) detail = 'File exceeds maximum upload size limit.';
     else if (status === 422) detail = 'Submitted data could not be processed (HTTP 422).';
     else if (status === 429) detail = 'Rate limit reached. Please wait briefly and try again.';
     else if (status === 502 || status === 503 || status === 504) {
-      detail = `Backend temporarily unavailable (HTTP ${status}). Retry in a few seconds.`;
+      detail = `Backend temporarily unavailable (HTTP ${status}). The server may be waking up.`;
     } else {
       detail = `Request failed (${status})`;
     }
   }
 
-  const err = new Error(detail);
-  err.status = status;
-  return err;
+  return createApiError(detail, { status, category, retryAfterMs, retryable });
 }
 
-export async function apiRequest(path, options = {}) {
-  if (!IS_API_CONFIGURED) {
-    const cfgErr = new Error(
-      'Production API URL is not configured (VITE_API_BASE_URL missing on Vercel).'
+function normalizeNetworkError(err, didTimeout) {
+  if (didTimeout) {
+    return createApiError(
+      'Request timed out. The server may be waking up from sleep or handling a busy connection.',
+      { status: 504, category: 'TIMEOUT', retryable: true }
     );
-    cfgErr.status = 0;
-    throw cfgErr;
   }
-
-  const {
-    timeoutMs = 30000,
-    expectText = false,
-    signal: externalSignal,
-    ...fetchOptions
-  } = options;
-
-  const token = getAuthToken();
-  const headers = new Headers(fetchOptions.headers || {});
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+  if (err?.name === 'AbortError' || err?.category === 'ABORTED') {
+    const abortErr = new Error(err?.message || 'Request aborted');
+    abortErr.name = 'AbortError';
+    abortErr.category = 'ABORTED';
+    abortErr.status = 0;
+    return abortErr;
   }
-  if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
+  if (!isBrowserOnline()) {
+    return createApiError(
+      'You appear to be offline. Reconnect your mobile or Wi-Fi connection to continue.',
+      { status: 0, category: 'OFFLINE', retryable: false }
+    );
   }
+  return createApiError(
+    'Unable to reach the backend server. Check your connection, wait a few seconds if the server is waking up, or verify CORS.',
+    { status: 0, category: 'NETWORK_OR_CORS', retryable: true }
+  );
+}
 
+async function executeSingleAttempt(path, fetchOptions, headers, timeoutMs, externalSignal) {
   const { signal, didTimeout, cleanup } = createCombinedSignal(externalSignal, timeoutMs);
-
   let res;
   try {
     res = await fetch(`${API_BASE}${path}`, {
@@ -135,42 +277,191 @@ export async function apiRequest(path, options = {}) {
       signal,
     });
   } catch (err) {
-    if (didTimeout()) {
-      const tErr = new Error('Request timed out. The backend may be cold-starting or busy.');
-      tErr.status = 504;
-      throw tErr;
-    }
-    if (err?.name === 'AbortError') throw err;
-    const netErr = new Error(
-      'Unable to reach the backend server. Check your connection or backend status.'
-    );
-    netErr.status = 0;
-    throw netErr;
+    throw normalizeNetworkError(err, didTimeout());
   } finally {
     cleanup();
   }
+  return res;
+}
 
-  if (res.status === 401) {
-    setAuthToken('');
-    window.dispatchEvent(new CustomEvent('workshopnotes:unauthorized'));
-  }
-
-  if (!res.ok) {
-    throw await buildApiError(res);
-  }
-
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('application/json')) {
-    return res.json();
-  }
-  if (!expectText && contentType.includes('text/html')) {
-    const htmlErr = new Error(
-      'Unexpected HTML response from API endpoint. Verify VITE_API_BASE_URL points to the Render backend.'
+export async function apiRequest(path, options = {}) {
+  if (!IS_API_CONFIGURED) {
+    const cfgErr = createApiError(
+      'Production API URL is not configured (VITE_API_BASE_URL missing on Vercel).',
+      { status: 0, category: 'CONFIG_MISSING', retryable: false }
     );
-    htmlErr.status = 502;
-    throw htmlErr;
+    recordDiagnostic({ method: options.method || 'GET', endpoint: sanitizeEndpointForLog(path), status: 0, category: 'CONFIG_MISSING' });
+    throw cfgErr;
   }
-  return res.text();
+
+  const {
+    timeoutMs: explicitTimeoutMs,
+    expectText = false,
+    signal: externalSignal,
+    retries,
+    retry = true,
+    retryBaseDelayMs = 650,
+    dedupe,
+    ...fetchOptions
+  } = options;
+
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const isSafe = isSafeRetryableMethod(method);
+  const timeoutMs = resolveTimeoutMs(path, method, explicitTimeoutMs);
+  const endpoint = sanitizeEndpointForLog(path);
+  const maxRetries =
+    retry === false || !isSafe
+      ? 0
+      : Number.isInteger(retries) && retries >= 0
+      ? retries
+      : 2;
+
+  const shouldDedupe = isSafe && dedupe !== false && !externalSignal;
+  const dedupeKey = `${method}:${path}`;
+  if (shouldDedupe && inflightGetRequests.has(dedupeKey)) {
+    return inflightGetRequests.get(dedupeKey);
+  }
+
+  const runPromise = (async () => {
+    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const token = getAuthToken();
+    const headers = new Headers(fetchOptions.headers || {});
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const hasBody = fetchOptions.body !== undefined && fetchOptions.body !== null;
+    if (hasBody && !(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    let attempt = 0;
+    let lastError = null;
+
+    while (attempt <= maxRetries) {
+      let res;
+      try {
+        res = await executeSingleAttempt(path, { ...fetchOptions, method }, headers, timeoutMs, externalSignal);
+      } catch (err) {
+        lastError = err;
+        if (err.category === 'ABORTED' || !err.retryable || attempt >= maxRetries) {
+          recordDiagnostic({
+            method,
+            endpoint,
+            durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+            status: err.status || 0,
+            retries: attempt,
+            category: err.category || 'NETWORK_OR_CORS',
+          });
+          throw err;
+        }
+        const jitter = Math.floor(Math.random() * 250);
+        const backoff = Math.min(5000, retryBaseDelayMs * 2 ** attempt) + jitter;
+        attempt += 1;
+        await sleepAbortable(backoff, externalSignal, err.category === 'OFFLINE');
+        continue;
+      }
+
+      // Guard for single-shot mocked fetch in unit tests returning undefined on subsequent retries
+      if (!res || typeof res.ok !== 'boolean') {
+        if (lastError) throw lastError;
+        throw createApiError('Empty response received from fetch transport.', {
+          status: 0,
+          category: 'NETWORK_OR_CORS',
+        });
+      }
+
+      if (res.status === 401) {
+        setAuthToken('');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('workshopnotes:unauthorized'));
+        }
+        const authErr = await buildApiError(res);
+        recordDiagnostic({
+          method,
+          endpoint,
+          durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+          status: 401,
+          retries: attempt,
+          category: 'AUTH',
+        });
+        throw authErr;
+      }
+
+      if (!res.ok) {
+        const httpErr = await buildApiError(res);
+        lastError = httpErr;
+        if (httpErr.retryable && isSafe && attempt < maxRetries) {
+          const jitter = Math.floor(Math.random() * 250);
+          const backoff = httpErr.retryAfterMs || Math.min(5000, retryBaseDelayMs * 2 ** attempt) + jitter;
+          attempt += 1;
+          await sleepAbortable(backoff, externalSignal);
+          continue;
+        }
+        recordDiagnostic({
+          method,
+          endpoint,
+          durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+          status: httpErr.status,
+          retries: attempt,
+          category: httpErr.category,
+        });
+        throw httpErr;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const data = await res.json();
+        recordDiagnostic({
+          method,
+          endpoint,
+          durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+          status: res.status,
+          retries: attempt,
+          category: 'OK',
+        });
+        return data;
+      }
+      if (!expectText && contentType.includes('text/html')) {
+        const htmlErr = createApiError(
+          'Unexpected HTML response from API endpoint. Verify VITE_API_BASE_URL points to the Render backend.',
+          { status: 502, category: 'GATEWAY' }
+        );
+        recordDiagnostic({
+          method,
+          endpoint,
+          durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+          status: 502,
+          retries: attempt,
+          category: 'GATEWAY',
+        });
+        throw htmlErr;
+      }
+      const txt = await res.text();
+      recordDiagnostic({
+        method,
+        endpoint,
+        durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+        status: res.status,
+        retries: attempt,
+        category: 'OK',
+      });
+      return txt;
+    }
+
+    throw lastError || createApiError('Request failed after retries.', { status: 0, category: 'NETWORK_OR_CORS' });
+  })();
+
+  if (shouldDedupe) {
+    inflightGetRequests.set(dedupeKey, runPromise);
+    const cleanupDedupe = () => {
+      if (inflightGetRequests.get(dedupeKey) === runPromise) {
+        inflightGetRequests.delete(dedupeKey);
+      }
+    };
+    runPromise.then(cleanupDedupe, cleanupDedupe);
+  }
+
+  return runPromise;
 }
 
 export function getDocumentFileUrl(docId) {
@@ -178,13 +469,146 @@ export function getDocumentFileUrl(docId) {
 }
 
 /**
+ * Subscribe to browser network/tab lifecycle recovery events (online, visible, pageshow).
+ */
+export function subscribeNetworkRecovery({ onRecover, onOffline } = {}) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return () => {};
+  }
+
+  const handleOnline = () => onRecover?.('online');
+  const handleOffline = () => onOffline?.('offline');
+  const handleVisibility = () => {
+    if (!document.hidden) onRecover?.('visibility');
+  };
+  const handlePageShow = (e) => {
+    if (e.persisted || !document.hidden) onRecover?.('pageshow');
+  };
+
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
+  window.addEventListener('pageshow', handlePageShow);
+  document.addEventListener('visibilitychange', handleVisibility);
+
+  return () => {
+    window.removeEventListener('online', handleOnline);
+    window.removeEventListener('offline', handleOffline);
+    window.removeEventListener('pageshow', handlePageShow);
+    document.removeEventListener('visibilitychange', handleVisibility);
+  };
+}
+
+/**
+ * Sequential non-overlapping poller with visibility/offline pause and exponential backoff on transient failures.
+ */
+export function createSequentialPoller({
+  task,
+  intervalMs = 2500,
+  maxBackoffMs = 15000,
+  runImmediately = false,
+}) {
+  let stopped = false;
+  let timerId = null;
+  let failStreak = 0;
+  let activeController = null;
+  let running = false;
+
+  const clearTimer = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+
+  const isPausedByEnvironment = () => {
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    return hidden || !isBrowserOnline();
+  };
+
+  const scheduleNext = (delay) => {
+    clearTimer();
+    if (stopped || isPausedByEnvironment()) return;
+    timerId = setTimeout(() => {
+      void executeOnce();
+    }, delay);
+  };
+
+  const executeOnce = async () => {
+    if (stopped || running || isPausedByEnvironment()) return;
+    running = true;
+    clearTimer();
+    activeController = new AbortController();
+    let ok = false;
+    try {
+      ok = await task(activeController.signal);
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        ok = false;
+      } else {
+        ok = true;
+      }
+    } finally {
+      activeController = null;
+      running = false;
+    }
+
+    if (stopped) return;
+    if (ok !== false) {
+      failStreak = 0;
+      scheduleNext(intervalMs);
+    } else {
+      failStreak = Math.min(failStreak + 1, 5);
+      const backoff = Math.min(maxBackoffMs, Math.round(intervalMs * 1.6 ** failStreak));
+      scheduleNext(backoff);
+    }
+  };
+
+  const unsubscribe = subscribeNetworkRecovery({
+    onRecover: () => {
+      if (!stopped) {
+        failStreak = 0;
+        void executeOnce();
+      }
+    },
+    onOffline: () => {
+      clearTimer();
+    },
+  });
+
+  if (runImmediately) {
+    void executeOnce();
+  } else {
+    scheduleNext(intervalMs);
+  }
+
+  return {
+    triggerNow: () => {
+      if (!stopped) void executeOnce();
+    },
+    stop: () => {
+      stopped = true;
+      clearTimer();
+      unsubscribe();
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+    },
+  };
+}
+
+/**
  * Streams Server-Sent Events from POST /api/chat/stream with AbortController + timeout support.
  */
 export async function streamChatSSE(payload, handlers, externalSignal, options = {}) {
   if (!IS_API_CONFIGURED) {
-    throw new Error('Production API URL is not configured (VITE_API_BASE_URL missing on Vercel).');
+    throw createApiError('Production API URL is not configured (VITE_API_BASE_URL missing on Vercel).', {
+      status: 0,
+      category: 'CONFIG_MISSING',
+    });
   }
-  const { timeoutMs = 90000 } = options;
+  const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const { timeoutMs = TIMEOUT_PROFILES.stream } = options;
   const { signal, didTimeout, cleanup } = createCombinedSignal(externalSignal, timeoutMs);
 
   const token = getAuthToken();
@@ -202,17 +626,29 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
 
     if (res.status === 401) {
       setAuthToken('');
-      window.dispatchEvent(new CustomEvent('workshopnotes:unauthorized'));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('workshopnotes:unauthorized'));
+      }
     }
 
     if (!res.ok) {
-      throw await buildApiError(res);
+      const apiErr = await buildApiError(res);
+      recordDiagnostic({
+        method: 'POST',
+        endpoint: '/chat/stream',
+        durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+        status: apiErr.status,
+        retries: 0,
+        category: apiErr.category,
+      });
+      throw apiErr;
     }
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (contentType.includes('text/html')) {
-      throw new Error(
-        'Unexpected HTML response instead of SSE stream. Verify VITE_API_BASE_URL configuration.'
+      throw createApiError(
+        'Unexpected HTML response instead of SSE stream. Verify VITE_API_BASE_URL configuration.',
+        { status: 502, category: 'GATEWAY' }
       );
     }
 
@@ -249,13 +685,31 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
         }
       }
     }
+    recordDiagnostic({
+      method: 'POST',
+      endpoint: '/chat/stream',
+      durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+      status: res.status,
+      retries: 0,
+      category: 'OK',
+    });
   } catch (err) {
-    if (didTimeout()) {
-      const tErr = new Error('AI stream timed out. Please retry your question.');
-      tErr.status = 504;
-      throw tErr;
+    if (err?.category && err?.status !== undefined) {
+      throw err;
     }
-    throw err;
+    const normalized = normalizeNetworkError(err, didTimeout());
+    if (normalized.category === 'TIMEOUT') {
+      normalized.message = 'AI stream timed out. Please retry your question.';
+    }
+    recordDiagnostic({
+      method: 'POST',
+      endpoint: '/chat/stream',
+      durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
+      status: normalized.status || 0,
+      retries: 0,
+      category: normalized.category,
+    });
+    throw normalized;
   } finally {
     cleanup();
   }

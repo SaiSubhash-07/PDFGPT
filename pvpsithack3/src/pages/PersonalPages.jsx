@@ -215,7 +215,7 @@ export function SettingsPage() {
         <div className="text-xs text-[var(--ink-secondary)] space-y-1">
           <div>Backend Status: <strong className="text-emerald-600">{health?.status || 'checking...'}</strong></div>
           <div>Groq Cloud API: <strong className="text-[var(--ink)]">{health?.groq_configured ? `Connected (${health.groq_primary_model})` : 'Not configured (Extractive RAG fallback active)'}</strong></div>
-          <div>Embeddings & Vector Stores: <strong className="text-[var(--ink)]">{health?.embedding_model} • FAISS + ChromaDB</strong></div>
+          <div>Embeddings & Vector Stores: <strong className="text-[var(--ink)]">{health?.embedding_model} • {health?.vector_engines?.length ? health.vector_engines.map((e) => (e === 'chromadb' ? 'ChromaDB' : e.toUpperCase())).join(' + ') : 'FAISS'} + BM25</strong></div>
         </div>
         <div className="flex flex-wrap gap-3 pt-2">
           <button type="button" onClick={handleBackup} className="px-3.5 py-2 rounded-xl bg-[var(--surface-muted)] border border-[var(--border-neutral)] text-xs font-semibold text-[var(--ink)] inline-flex items-center gap-1.5 cursor-pointer">

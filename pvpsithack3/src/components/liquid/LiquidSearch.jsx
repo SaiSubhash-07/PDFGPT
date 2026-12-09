@@ -9,6 +9,7 @@ import { apiRequest } from '../../api/client';
 export function LiquidSearch({ onOpenPalette }) {
   const navigate = useNavigate();
   const inputRef = useRef(null);
+  const searchAbortRef = useRef(null);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState(null);
   const [focused, setFocused] = useState(false);
@@ -21,24 +22,34 @@ export function LiquidSearch({ onOpenPalette }) {
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      searchAbortRef.current?.abort();
+    };
   }, []);
 
   const handleSearch = async (e) => {
     e.preventDefault();
     if (!query.trim()) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     try {
       const res = await apiRequest('/documents/search', {
         method: 'POST',
         body: JSON.stringify({ query: query.trim(), top_k: 5 }),
+        signal: controller.signal,
       });
       setResults(res.results || []);
-    } catch {
-      setResults([]);
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        setResults([]);
+      }
     }
   };
 
   const handleClear = () => {
+    searchAbortRef.current?.abort();
     setQuery('');
     setResults(null);
     inputRef.current?.focus();

@@ -219,7 +219,7 @@ export function AnalyticsPage() {
         <div>
           <h2 className="font-display font-bold text-base text-[var(--ink)]">RAG Evaluation Lab</h2>
           <p className="text-xs text-[var(--ink-secondary)]">
-            Measure real hybrid retrieval scores (FAISS + ChromaDB + BM25 + RRF) and query latency against your indexed documents.
+            Measure real hybrid retrieval scores (FAISS + BM25 + RRF) and query latency against your indexed documents.
           </p>
         </div>
 

@@ -170,8 +170,8 @@ export function AuthPage() {
       setZoomingOut(false);
       triggerShake();
       const msg = err?.message || 'Authentication failed';
-      if (msg.toLowerCase().includes('failed to fetch') || msg.toLowerCase().includes('network')) {
-        setError('Unable to reach the PDFGPT server. Verify the backend is running.');
+      if (err?.isNetworkError || err?.status === 0 || err?.status >= 502 || msg.toLowerCase().includes('network')) {
+        setError(msg || 'Unable to reach the PDFGPT server. Verify your connection or backend status.');
         setErrorKind('network');
       } else {
         setError(msg);
@@ -258,7 +258,7 @@ export function AuthPage() {
                     {mode === 'login'
                       ? 'Return to your grounded workshop notes, quizzes, and research threads.'
                       : mode === 'register'
-                      ? 'Private workspace with isolated FAISS & ChromaDB citation indexes.'
+                      ? 'Private workspace with isolated FAISS + BM25 citation indexes.'
                       : mode === 'forgot'
                       ? 'Enter your email address to receive time-limited reset instructions.'
                       : 'Choose a new password with at least 6 characters.'}
@@ -580,7 +580,7 @@ export function AuthPage() {
           <span>—</span>
           <span className="font-editorial italic text-sm text-[#D95732]">Beyond Pages. Beyond Possibilities.</span>
         </span>
-        <span className="font-mono text-[11px]">FAISS • ChromaDB • BM25 • Groq Inference</span>
+        <span className="font-mono text-[11px]">FAISS • BM25 • Semantic RAG • Groq Inference</span>
       </footer>
     </div>
   );

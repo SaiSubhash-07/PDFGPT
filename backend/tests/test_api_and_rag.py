@@ -631,7 +631,43 @@ def test_low_memory_profile_lazy_cleanup_and_pandas_free_csv(tmp_path):
     assert "Summary Statistics" in parsed_csv.pages[0].text
 
 
+def test_faiss_recovers_from_corrupted_meta_and_saves_atomically(tmp_path):
+    import numpy as np
+    from app.rag.vector_store import FAISSVectorStore
 
+    store = FAISSVectorStore(str(tmp_path / "faiss_corrupt"), dimension=4)
+    uid = "corrupt-user-1"
+    vec = np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
 
+    store.add_chunks(
+        user_id=uid,
+        document_id="doc-a",
+        chunk_ids=["c1"],
+        texts=["First chunk"],
+        embeddings=vec,
+        metadatas=[{"page": 1}],
+    )
+    idx_path, meta_path = store._user_paths(uid)
+    assert idx_path.exists() and meta_path.exists()
+    assert not list((tmp_path / "faiss_corrupt").glob("*.tmp"))
+
+    # Inject exact "Extra data" trailing garbage (reproducing non-atomic truncation bug)
+    corrupt_raw = meta_path.read_text(encoding="utf-8") + ' {"chunk_id": "stale"}]'
+    meta_path.write_text(corrupt_raw, encoding="utf-8")
+
+    # delete_document and add_chunks must self-heal instead of raising JSONDecodeError
+    store.delete_document(uid, "doc-b")
+    store.add_chunks(
+        user_id=uid,
+        document_id="doc-c",
+        chunk_ids=["c2"],
+        texts=["Recovered chunk"],
+        embeddings=vec,
+        metadatas=[{"page": 1}],
+    )
+    hits = store.search(uid, vec[0], top_k=5)
+    assert len(hits) == 1
+    assert hits[0].document_id == "doc-c"
+    assert not list((tmp_path / "faiss_corrupt").glob("*.tmp"))
 
 

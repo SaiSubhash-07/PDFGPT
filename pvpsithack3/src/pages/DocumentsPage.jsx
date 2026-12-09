@@ -11,7 +11,7 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react';
-import { apiRequest } from '../api/client';
+import { apiRequest, createSequentialPoller, subscribeNetworkRecovery } from '../api/client';
 import { EmptyState, SkeletonCard } from '../components/common/SkeletonLoader';
 import { DocumentViewerModal } from '../components/viewer/DocumentViewerModal';
 import { StudioHero } from '../components/liquid/StudioHero';
@@ -41,30 +41,86 @@ export function DocumentsPage() {
   const [uploading, setUploading] = useState(false);
   const [banner, setBanner] = useState(null);
   const [viewerDoc, setViewerDoc] = useState(null);
+  const activeLoadControllerRef = useRef(null);
+  const requestSeqRef = useRef(0);
 
-  const loadDocuments = useCallback(async () => {
+  const loadDocuments = useCallback(async ({ signal: externalSignal } = {}) => {
+    if (activeLoadControllerRef.current) {
+      activeLoadControllerRef.current.abort();
+    }
+    const localController = new AbortController();
+    activeLoadControllerRef.current = localController;
+    const reqId = ++requestSeqRef.current;
+
+    const onExternalAbort = () => localController.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        localController.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
     try {
       const qs = new URLSearchParams();
       if (search.trim()) qs.set('search', search.trim());
       if (subjectFilter) qs.set('subject', subjectFilter);
-      const data = await apiRequest(`/documents?${qs.toString()}`);
+      const data = await apiRequest(`/documents?${qs.toString()}`, {
+        signal: localController.signal,
+      });
+      if (reqId !== requestSeqRef.current) return true;
       setDocuments(data.items || []);
+      // Clear stale network connection errors once connectivity recovers without clearing upload/doc notices
+      setBanner((prev) => (prev?.isConnectionError ? null : prev));
+      return true;
     } catch (err) {
-      setBanner({ type: 'error', text: err.message });
+      if (err?.name === 'AbortError' || err?.category === 'ABORTED') {
+        return true;
+      }
+      if (reqId === requestSeqRef.current) {
+        setBanner({
+          type: 'error',
+          text: err.message,
+          isConnectionError: Boolean(err?.isNetworkError || err?.status === 0 || err?.status >= 500),
+        });
+      }
+      return false;
     } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      if (activeLoadControllerRef.current === localController) {
+        activeLoadControllerRef.current = null;
+      }
       setLoading(false);
     }
   }, [search, subjectFilter]);
 
   useEffect(() => {
     loadDocuments();
+    return () => {
+      if (activeLoadControllerRef.current) {
+        activeLoadControllerRef.current.abort();
+      }
+    };
   }, [loadDocuments]);
 
   useEffect(() => {
     const hasPending = documents.some((d) => d.status === 'queued' || d.status === 'processing');
-    if (!hasPending) return;
-    const id = setInterval(loadDocuments, 2200);
-    return () => clearInterval(id);
+    if (!hasPending) {
+      return subscribeNetworkRecovery({
+        onRecover: () => {
+          void loadDocuments();
+        },
+      });
+    }
+    const poller = createSequentialPoller({
+      task: (signal) => loadDocuments({ signal }),
+      intervalMs: 2500,
+      maxBackoffMs: 15000,
+      runImmediately: false,
+    });
+    return () => poller.stop();
   }, [documents, loadDocuments]);
 
   useEffect(() => {
@@ -77,6 +133,27 @@ export function DocumentsPage() {
   const handleFilesUpload = async (fileList) => {
     const files = Array.from(fileList || []);
     if (!files.length) return;
+
+    const maxBytes = 25 * 1024 * 1024;
+    const emptyFile = files.find((f) => Number(f.size) === 0);
+    if (emptyFile) {
+      setBanner({
+        type: 'error',
+        text: `Selected file '${emptyFile.name}' is empty or unreadable on this device. Save a local copy and retry.`,
+        isConnectionError: false,
+      });
+      return;
+    }
+    const oversizedFile = files.find((f) => Number(f.size) > maxBytes);
+    if (oversizedFile) {
+      setBanner({
+        type: 'error',
+        text: `'${oversizedFile.name}' exceeds the 25 MB upload limit.`,
+        isConnectionError: false,
+      });
+      return;
+    }
+
     setUploading(true);
     setBanner(null);
     try {
@@ -87,7 +164,7 @@ export function DocumentsPage() {
       const res = await apiRequest('/documents/upload', {
         method: 'POST',
         body: formData,
-        timeoutMs: 120000,
+        timeoutMs: 180000,
       });
 
       const dupCount = res.duplicates?.length || 0;
@@ -102,7 +179,12 @@ export function DocumentsPage() {
       }
       await loadDocuments();
     } catch (err) {
-      setBanner({ type: 'error', text: err.message });
+      const isConnErr = Boolean(err?.isNetworkError || err?.status === 0 || err?.status === 504);
+      if (isConnErr) {
+        // Reconcile server state instead of blindly retrying a non-idempotent POST upload
+        await loadDocuments().catch(() => {});
+      }
+      setBanner({ type: 'error', text: err.message, isConnectionError: isConnErr });
     } finally {
       setUploading(false);
     }
@@ -119,7 +201,7 @@ export function DocumentsPage() {
   };
 
   const handleDelete = async (id, title) => {
-    if (!window.confirm(`Delete '${title}' and remove its embeddings from FAISS & ChromaDB?`)) return;
+    if (!window.confirm(`Delete '${title}' and remove its embeddings from the FAISS vector index?`)) return;
     try {
       await apiRequest(`/documents/${id}`, { method: 'DELETE' });
       await loadDocuments();
@@ -135,7 +217,7 @@ export function DocumentsPage() {
       <StudioHero
         badge="Knowledge Indexing Engine"
         title="Document Library"
-        description="Upload PDF, DOCX, PPTX, Markdown, TXT, CSV, or OCR images with single-pass FAISS + ChromaDB vector indexing and page-level citations."
+        description="Upload PDF, DOCX, PPTX, Markdown, or TXT/CSV handouts with single-pass FAISS + BM25 hybrid indexing and page-level citations."
         illustration="documents"
         compact={documents.length > 0}
       />

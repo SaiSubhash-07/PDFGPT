@@ -3,9 +3,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import logging
+import os
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional
+import uuid
 import numpy as np
 
 from app.core.config import get_settings
@@ -73,20 +75,47 @@ class FAISSVectorStore(BaseVectorStore):
 
         idx_path, meta_path = self._user_paths(user_id)
         if idx_path.exists() and meta_path.exists():
-            index = faiss.read_index(str(idx_path))
-            if index.d != self._dimension:
-                logger.warning("FAISS dimension mismatch for user %s; rebuilding empty index", user_id)
-                return faiss.IndexFlatIP(self._dimension), []
-            records = json.loads(meta_path.read_text(encoding="utf-8"))
-            return index, records
+            try:
+                index = faiss.read_index(str(idx_path))
+                if index.d != self._dimension:
+                    logger.warning("FAISS dimension mismatch for user %s; rebuilding empty index", user_id)
+                    idx_path.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
+                    return faiss.IndexFlatIP(self._dimension), []
+                records = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(records, list) or len(records) != index.ntotal:
+                    raise ValueError(
+                        f"FAISS metadata/index mismatch (records={len(records) if isinstance(records, list) else type(records).__name__}, ntotal={index.ntotal})"
+                    )
+                return index, records
+            except Exception as exc:
+                logger.warning(
+                    "Corrupted FAISS index or metadata for user %s (%s); resetting index cleanly",
+                    user_id,
+                    exc,
+                )
+                idx_path.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
+        elif idx_path.exists() or meta_path.exists():
+            idx_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
         return faiss.IndexFlatIP(self._dimension), []
 
     def _save_user_index(self, user_id: str, index, records: List[Dict[str, Any]]) -> None:
         import faiss
 
         idx_path, meta_path = self._user_paths(user_id)
-        faiss.write_index(index, str(idx_path))
-        meta_path.write_text(json.dumps(records), encoding="utf-8")
+        suffix = uuid.uuid4().hex[:8]
+        idx_tmp = self._base_dir / f".{idx_path.name}.{suffix}.tmp"
+        meta_tmp = self._base_dir / f".{meta_path.name}.{suffix}.tmp"
+        try:
+            faiss.write_index(index, str(idx_tmp))
+            meta_tmp.write_text(json.dumps(records), encoding="utf-8")
+            os.replace(idx_tmp, idx_path)
+            os.replace(meta_tmp, meta_path)
+        finally:
+            idx_tmp.unlink(missing_ok=True)
+            meta_tmp.unlink(missing_ok=True)
 
     def add_chunks(
         self,
@@ -127,10 +156,11 @@ class FAISSVectorStore(BaseVectorStore):
 
         new_index = faiss.IndexFlatIP(self._dimension)
         new_records: List[Dict[str, Any]] = []
-        if keep_indices and old_index.ntotal > 0:
-            vecs = np.vstack([old_index.reconstruct(i) for i in keep_indices]).astype(np.float32)
+        valid_keep = [i for i in keep_indices if 0 <= i < old_index.ntotal and 0 <= i < len(old_records)]
+        if valid_keep and old_index.ntotal > 0:
+            vecs = np.vstack([old_index.reconstruct(i) for i in valid_keep]).astype(np.float32)
             new_index.add(vecs)
-            new_records = [old_records[i] for i in keep_indices]
+            new_records = [old_records[i] for i in valid_keep]
         self._save_user_index(user_id, new_index, new_records)
 
     def search(
@@ -170,7 +200,7 @@ class FAISSVectorStore(BaseVectorStore):
 
     def delete_document(self, user_id: str, document_id: str) -> None:
         idx_path, meta_path = self._user_paths(user_id)
-        if not idx_path.exists() or not meta_path.exists():
+        if not idx_path.exists() and not meta_path.exists():
             return
         with self._lock:
             index, records = self._load_user_index(user_id)
