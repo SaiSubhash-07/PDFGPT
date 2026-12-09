@@ -12,6 +12,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { apiRequest, createSequentialPoller } from '../../api/client';
+import { buildUploadFormData, UPLOAD_TIMEOUT_MS } from '../../utils/fileUpload';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { GlassDialog, GlassInput } from './LiquidGlassSurface';
@@ -95,11 +96,8 @@ export function StudioToolbar({ onOpenMobileMenu, onOpenPalette, onQuickUpload }
     try {
       const safeName = `${pasteTitle.trim().replace(/[^a-zA-Z0-9_-]+/g, '_') || 'note'}.md`;
       const blob = new Blob([`# ${pasteTitle.trim()}\n\n${pasteBody.trim()}`], { type: 'text/markdown' });
-      const file = new File([blob], safeName, { type: 'text/markdown' });
-      const formData = new FormData();
-      formData.append('files', file);
-      formData.append('subject', pasteSubject.trim() || 'Workshop Notes');
-      await apiRequest('/documents/upload', { method: 'POST', body: formData, timeoutMs: 120000 });
+      const formData = buildUploadFormData([{ blob, name: safeName }], pasteSubject.trim() || 'Workshop Notes');
+      await apiRequest('/documents/upload', { method: 'POST', body: formData, timeoutMs: UPLOAD_TIMEOUT_MS, retries: 0 });
       setPasteBody('');
       setPasteOpen(false);
       navigate('/documents');

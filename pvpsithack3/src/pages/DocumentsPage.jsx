@@ -12,6 +12,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { apiRequest, createSequentialPoller, subscribeNetworkRecovery } from '../api/client';
+import { uploadStableDocuments } from '../utils/fileUpload';
 import { EmptyState, SkeletonCard } from '../components/common/SkeletonLoader';
 import { DocumentViewerModal } from '../components/viewer/DocumentViewerModal';
 import { StudioHero } from '../components/liquid/StudioHero';
@@ -132,39 +133,14 @@ export function DocumentsPage() {
 
   const handleFilesUpload = async (fileList) => {
     const files = Array.from(fileList || []);
-    if (!files.length) return;
-
-    const maxBytes = 25 * 1024 * 1024;
-    const emptyFile = files.find((f) => Number(f.size) === 0);
-    if (emptyFile) {
-      setBanner({
-        type: 'error',
-        text: `Selected file '${emptyFile.name}' is empty or unreadable on this device. Save a local copy and retry.`,
-        isConnectionError: false,
-      });
-      return;
-    }
-    const oversizedFile = files.find((f) => Number(f.size) > maxBytes);
-    if (oversizedFile) {
-      setBanner({
-        type: 'error',
-        text: `'${oversizedFile.name}' exceeds the 25 MB upload limit.`,
-        isConnectionError: false,
-      });
-      return;
-    }
+    if (!files.length || uploading) return;
 
     setUploading(true);
     setBanner(null);
     try {
-      const formData = new FormData();
-      files.forEach((f) => formData.append('files', f));
-      formData.append('subject', uploadSubject || 'General Workshop');
-
-      const res = await apiRequest('/documents/upload', {
-        method: 'POST',
-        body: formData,
-        timeoutMs: 180000,
+      const res = await uploadStableDocuments({
+        fileList: files,
+        subject: uploadSubject || 'General Workshop',
       });
 
       const dupCount = res.duplicates?.length || 0;
@@ -179,7 +155,9 @@ export function DocumentsPage() {
       }
       await loadDocuments();
     } catch (err) {
-      const isConnErr = Boolean(err?.isNetworkError || err?.status === 0 || err?.status === 504);
+      const isConnErr = Boolean(
+        !err?.isFileReadError && (err?.isNetworkError || err?.status === 0 || err?.status === 504)
+      );
       if (isConnErr) {
         // Reconcile server state instead of blindly retrying a non-idempotent POST upload
         await loadDocuments().catch(() => {});
@@ -232,7 +210,8 @@ export function DocumentsPage() {
         onDrop={(e) => {
           e.preventDefault();
           setDragActive(false);
-          handleFilesUpload(e.dataTransfer.files);
+          const droppedFiles = Array.from(e.dataTransfer?.files || []);
+          void handleFilesUpload(droppedFiles);
         }}
         className={`bg-[var(--surface-card)] shadow-[var(--shadow-liquid-2)] border-2 border-dashed rounded-2xl p-5 sm:p-6 transition-all ${
           dragActive ? 'border-[#D95732] bg-[#E8D8CA]/45 scale-[1.005]' : 'border-[var(--border-neutral)]'
@@ -261,9 +240,14 @@ export function DocumentsPage() {
               type="file"
               multiple
               accept=".pdf,.docx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp"
-              onChange={(e) => {
-                handleFilesUpload(e.target.files);
-                e.target.value = '';
+              onChange={async (e) => {
+                const input = e.target;
+                const selectedFiles = Array.from(input.files || []);
+                try {
+                  await handleFilesUpload(selectedFiles);
+                } finally {
+                  input.value = '';
+                }
               }}
               className="hidden"
             />

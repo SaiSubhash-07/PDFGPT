@@ -588,4 +588,83 @@ describe('PDFGPT — Warm Editorial Research Studio Frontend', () => {
     localStorage.removeItem('workshopnotes_token');
     Object.defineProperty(window.navigator, 'onLine', { configurable: true, get: () => true });
   });
+
+  it('prepareStableUploadFiles clones bytes into stable Blob with original filename, validates 25MB limit and unreadable SAF files, and preserves multipart boundary', async () => {
+    const {
+      prepareStableUploadFiles,
+      buildUploadFormData,
+      uploadStableDocuments,
+      MAX_UPLOAD_BYTES,
+    } = await import('../utils/fileUpload');
+
+    // 1. Clones File bytes into a fresh Blob (different object ref) & preserves name/MIME
+    const pdfBytes = new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF');
+    const originalFile = new File([pdfBytes], 'Samsung_Notes_Lecture.pdf', { type: 'application/pdf' });
+    const prepared = await prepareStableUploadFiles([originalFile]);
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0].blob).toBeInstanceOf(Blob);
+    expect(prepared[0].blob).not.toBe(originalFile);
+    expect(prepared[0].name).toBe('Samsung_Notes_Lecture.pdf');
+    expect(prepared[0].type).toBe('application/pdf');
+    expect(prepared[0].size).toBe(pdfBytes.byteLength);
+
+    const fd = buildUploadFormData(prepared, 'Neural Networks');
+    const uploadedEntry = fd.get('files');
+    expect(uploadedEntry).toBeInstanceOf(Blob);
+    expect(uploadedEntry.name).toBe('Samsung_Notes_Lecture.pdf');
+    expect(fd.get('subject')).toBe('Neural Networks');
+
+    // 2. Rejects NotReadableError / Android Google Drive SAF handle failures without fetch
+    global.fetch = vi.fn();
+    const unreadableFile = {
+      name: 'drive_handout.pdf',
+      size: 2048,
+      type: 'application/pdf',
+      arrayBuffer: () => Promise.reject(Object.assign(new Error('Permission revoked'), { name: 'NotReadableError' })),
+    };
+    await expect(uploadStableDocuments({ fileList: [unreadableFile], subject: 'ML' })).rejects.toThrow(
+      /save a local copy/i
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    // 3. Rejects files exceeding 25 MB limit cleanly without fetch
+    const hugeFile = {
+      name: 'oversized_deck.pdf',
+      size: MAX_UPLOAD_BYTES + 1,
+      type: 'application/pdf',
+      arrayBuffer: vi.fn(),
+    };
+    await expect(uploadStableDocuments({ fileList: [hugeFile], subject: 'ML' })).rejects.toThrow(/25 MB/i);
+    expect(hugeFile.arrayBuffer).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    // 4. Rejects empty / 0-byte files cleanly
+    const emptyFile = new File([], 'empty_download.txt', { type: 'text/plain' });
+    await expect(uploadStableDocuments({ fileList: [emptyFile], subject: 'ML' })).rejects.toThrow(
+      /empty or could not be accessed/i
+    );
+
+    // 5. Batches >3 files sequentially and merges uploaded + duplicates without Content-Type header override
+    global.fetch = vi.fn().mockImplementation((_url, init) => {
+      expect(init.headers.has('Content-Type')).toBe(false);
+      expect(init.body).toBeInstanceOf(FormData);
+      const count = init.body.getAll('files').length;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () =>
+          Promise.resolve({
+            uploaded: Array.from({ length: count }, (_, idx) => ({ id: `u-${idx}` })),
+            duplicates: [],
+          }),
+      });
+    });
+    const batchFiles = ['a.txt', 'b.txt', 'c.txt', 'd.txt'].map(
+      (n) => new File(['hello notes'], n, { type: 'text/plain' })
+    );
+    const merged = await uploadStableDocuments({ fileList: batchFiles, subject: 'Workshop' });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(merged.uploaded).toHaveLength(4);
+  });
 });
