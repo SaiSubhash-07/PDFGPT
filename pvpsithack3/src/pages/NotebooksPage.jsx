@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   BookOpen,
+  CheckCircle2,
   Download,
   FilePlus2,
   FolderOpen,
+  Loader2,
   PanelLeftClose,
   PanelRightClose,
   Printer,
@@ -11,8 +14,9 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
-import { API_BASE, apiRequest, getAuthToken } from '../api/client';
+import { API_BASE, apiRequest, getAuthToken, streamSummarySSE } from '../api/client';
 import { MarkdownRenderer } from '../components/common/MarkdownRenderer';
 import { EmptyState } from '../components/common/SkeletonLoader';
 import { StudioHero } from '../components/liquid/StudioHero';
@@ -44,66 +48,118 @@ export function NotebooksPage() {
   const [summaryType, setSummaryType] = useState('revision_notes');
   const [topicFocus, setTopicFocus] = useState('');
   const [generating, setGenerating] = useState(false);
+  const [genStage, setGenStage] = useState('');
+  const [banner, setBanner] = useState(null);
 
-  const loadNotebooks = useCallback(async () => {
-    const [nbRes, docRes] = await Promise.all([
-      apiRequest(`/notebooks?search=${encodeURIComponent(search)}`),
-      apiRequest('/documents?status=ready'),
-    ]);
-    setNotebooks(nbRes.items || []);
-    setDocuments(docRes.items || []);
-    if (!activeNb && nbRes.items?.length) {
-      setActiveNb(nbRes.items[0]);
-    }
-  }, [search, activeNb]);
+  const activeNbIdRef = useRef(null);
+  const notesReqSeqRef = useRef(0);
+  const notesAbortRef = useRef(null);
+  const genAbortRef = useRef(null);
 
   useEffect(() => {
-    loadNotebooks().catch(() => {});
+    activeNbIdRef.current = activeNb?.id || null;
+  }, [activeNb?.id]);
+
+  useEffect(() => {
+    return () => {
+      notesAbortRef.current?.abort();
+      genAbortRef.current?.abort();
+    };
+  }, []);
+
+  const loadNotebooks = useCallback(async () => {
+    try {
+      const [nbRes, docRes] = await Promise.all([
+        apiRequest(`/notebooks?search=${encodeURIComponent(search)}`),
+        apiRequest('/documents?status=ready'),
+      ]);
+      const items = nbRes.items || [];
+      setNotebooks(items);
+      setDocuments(docRes.items || []);
+      setActiveNb((prev) => {
+        if (!items.length) return null;
+        if (prev?.id) {
+          return items.find((item) => item.id === prev.id) || items[0];
+        }
+        return items[0];
+      });
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        setBanner({ type: 'error', text: err.message || 'Failed to load notebooks and documents.' });
+      }
+    }
+  }, [search]);
+
+  useEffect(() => {
+    void loadNotebooks();
   }, [loadNotebooks]);
 
   const loadNotes = useCallback(async (nbId) => {
+    notesAbortRef.current?.abort();
     if (!nbId) {
       setNotes([]);
       return;
     }
-    const res = await apiRequest(`/notebooks/${nbId}/notes`);
-    setNotes(res.items || []);
-    if (res.items?.length) {
-      const first = res.items[0];
-      setActiveNote(first);
-      setNoteTitle(first.title);
-      setNoteContent(first.content);
-      setNoteType(first.note_type);
-    } else {
-      setActiveNote(null);
-      setNoteTitle('');
-      setNoteContent('');
+    const controller = new AbortController();
+    notesAbortRef.current = controller;
+    const seq = ++notesReqSeqRef.current;
+
+    try {
+      const res = await apiRequest(`/notebooks/${nbId}/notes`, { signal: controller.signal });
+      if (seq !== notesReqSeqRef.current || activeNbIdRef.current !== nbId) return;
+      const items = res.items || [];
+      setNotes(items);
+      if (items.length) {
+        const first = items[0];
+        setActiveNote(first);
+        setNoteTitle(first.title);
+        setNoteContent(first.content);
+        setNoteType(first.note_type);
+      } else {
+        setActiveNote(null);
+        setNoteTitle('');
+        setNoteContent('');
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError' && seq === notesReqSeqRef.current) {
+        setBanner({ type: 'error', text: err.message || 'Failed to load notebook notes.' });
+      }
+    } finally {
+      if (notesAbortRef.current === controller) {
+        notesAbortRef.current = null;
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (activeNb?.id) loadNotes(activeNb.id);
+    if (activeNb?.id) void loadNotes(activeNb.id);
   }, [activeNb?.id, loadNotes]);
 
   const handleCreateNotebook = async (e) => {
     e.preventDefault();
     if (!newNbTitle.trim()) return;
-    const created = await apiRequest('/notebooks', {
-      method: 'POST',
-      body: JSON.stringify({
-        title: newNbTitle.trim(),
-        subject: newNbSubject.trim() || 'General',
-        folder: newNbFolder.trim() || 'Workshop Notes',
-      }),
-    });
-    setNewNbTitle('');
-    setActiveNb(created);
-    await loadNotebooks();
+    setBanner(null);
+    try {
+      const created = await apiRequest('/notebooks', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: newNbTitle.trim(),
+          subject: newNbSubject.trim() || 'General',
+          folder: newNbFolder.trim() || 'Workshop Notes',
+        }),
+      });
+      setNewNbTitle('');
+      setActiveNb(created);
+      await loadNotebooks();
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message || 'Failed to create notebook.' });
+    }
   };
 
   const handleSaveNote = async () => {
     if (!activeNb || !noteTitle.trim() || !noteContent.trim()) return;
     setSaving(true);
+    setBanner(null);
     try {
       if (activeNote) {
         const updated = await apiRequest(`/notes/${activeNote.id}`, {
@@ -119,44 +175,152 @@ export function NotebooksPage() {
         setActiveNote(created);
       }
       await loadNotes(activeNb.id);
+      setBanner({ type: 'success', text: 'Note saved to notebook.' });
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message || 'Failed to save note.' });
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeleteNote = async (id) => {
-    await apiRequest(`/notes/${id}`, { method: 'DELETE' });
-    setActiveNote(null);
-    setNoteTitle('');
-    setNoteContent('');
-    if (activeNb) loadNotes(activeNb.id);
+    try {
+      await apiRequest(`/notes/${id}`, { method: 'DELETE' });
+      setActiveNote(null);
+      setNoteTitle('');
+      setNoteContent('');
+      if (activeNb) await loadNotes(activeNb.id);
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message || 'Failed to delete note.' });
+    }
+  };
+
+  const applyGeneratedResult = useCallback((res, targetNbId) => {
+    notesAbortRef.current?.abort();
+    notesReqSeqRef.current += 1;
+
+    if (res.saved_note) {
+      const saved = res.saved_note;
+      if (!targetNbId || activeNbIdRef.current === saved.notebook_id) {
+        setNotes((prev) => [saved, ...prev.filter((n) => n.id !== saved.id)]);
+        setActiveNote(saved);
+        setNoteTitle(saved.title);
+        setNoteContent(saved.content);
+        setNoteType(saved.note_type);
+        setPreviewMode(true);
+      }
+      setNotebooks((prev) =>
+        prev.map((nb) =>
+          nb.id === saved.notebook_id ? { ...nb, note_count: (nb.note_count || 0) + 1 } : nb
+        )
+      );
+    } else {
+      setActiveNote(null);
+      setNoteTitle(res.title || 'Generated Study Notes');
+      setNoteContent(res.content || '');
+      setNoteType(summaryType);
+      setPreviewMode(true);
+    }
+
+    if (res.is_fallback) {
+      setBanner({
+        type: 'warning',
+        text:
+          res.notice ||
+          'AI synthesis fallback active. Verified extractive notes with page citations have been generated.',
+      });
+    } else {
+      setBanner({
+        type: 'success',
+        text: res.saved_note
+          ? `Study guide "${res.saved_note.title}" saved and ready in Markdown preview.`
+          : 'Study guide generated and opened in Markdown preview.',
+      });
+    }
+  }, [summaryType]);
+
+  const handleCancelGeneration = () => {
+    genAbortRef.current?.abort();
   };
 
   const handleGenerateSummary = async () => {
+    if (generating || documents.length === 0) return;
+
+    const targetNbId = activeNb?.id || null;
+    const controller = new AbortController();
+    genAbortRef.current = controller;
+
     setGenerating(true);
+    setBanner(null);
+    setGenStage('Retrieving source documents');
+
+    const payload = {
+      document_ids: summaryDocs,
+      summary_type: summaryType,
+      topic_focus: topicFocus,
+      save_to_notebook_id: targetNbId,
+    };
+
     try {
-      const res = await apiRequest('/summaries/generate', {
-        method: 'POST',
-        body: JSON.stringify({
-          document_ids: summaryDocs,
-          summary_type: summaryType,
-          topic_focus: topicFocus,
-          save_to_notebook_id: activeNb?.id || null,
-        }),
-      });
-      if (res.saved_note) {
-        setActiveNote(res.saved_note);
-        setNoteTitle(res.saved_note.title);
-        setNoteContent(res.saved_note.content);
-        setNoteType(res.saved_note.note_type);
-        if (activeNb) loadNotes(activeNb.id);
+      let streamResult = null;
+      let streamErr = null;
+      let streamUsed = false;
+
+      try {
+        await streamSummarySSE(
+          payload,
+          {
+            stage: (evt) => {
+              streamUsed = true;
+              if (evt?.label) setGenStage(evt.label);
+            },
+            result: (evt) => {
+              streamUsed = true;
+              streamResult = evt;
+            },
+            error: (evt) => {
+              streamUsed = true;
+              const err = new Error(evt?.detail || 'Study guide generation failed.');
+              err.status = evt?.status || 500;
+              streamErr = err;
+            },
+          },
+          controller.signal,
+          { timeoutMs: 180000 }
+        );
+      } catch (err) {
+        if (err?.name === 'AbortError' || err?.category === 'ABORTED') throw err;
+        if (!streamUsed && (err?.status === 404 || err?.status === 405)) {
+          setGenStage('Generating study material');
+          streamResult = await apiRequest('/summaries/generate', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+            timeoutMs: 180000,
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      if (streamErr) throw streamErr;
+      if (!streamResult || !String(streamResult.content || '').trim()) {
+        throw new Error('Backend returned empty study guide content. Please retry.');
+      }
+
+      applyGeneratedResult(streamResult, targetNbId);
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.category === 'ABORTED') {
+        setBanner({ type: 'warning', text: 'Study guide generation cancelled.' });
       } else {
-        setNoteTitle(res.title);
-        setNoteContent(res.content);
-        setNoteType(summaryType);
+        setBanner({ type: 'error', text: err?.message || 'Failed to generate study guide.' });
       }
     } finally {
       setGenerating(false);
+      setGenStage('');
+      if (genAbortRef.current === controller) {
+        genAbortRef.current = null;
+      }
     }
   };
 
@@ -211,6 +375,31 @@ export function NotebooksPage() {
           </div>
         }
       />
+
+      {banner && (
+        <div
+          role="status"
+          className={`p-3 rounded-2xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+            banner.type === 'error'
+              ? 'bg-rose-500/12 border-rose-500/40 text-rose-700 dark:text-rose-300'
+              : banner.type === 'warning'
+              ? 'bg-[#E8D8CA]/80 dark:bg-[#2D2923] border-[#D95732]/45 text-[var(--ink)]'
+              : 'bg-[#3E7B5E]/15 border-[#3E7B5E]/35 text-[var(--ink)]'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            {banner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-[#3E7B5E] shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-[#D95732] shrink-0" />
+            )}
+            <span>{banner.text}</span>
+          </span>
+          <button type="button" onClick={() => setBanner(null)} className="underline shrink-0 cursor-pointer">
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[70vh]">
         {showLeft && (
@@ -437,11 +626,29 @@ export function NotebooksPage() {
               ))}
             </div>
 
+            {generating && genStage && (
+              <div className="p-2.5 rounded-xl bg-[#FAF5EF] dark:bg-[#2A2620] border border-[#D95732]/30 text-xs text-[var(--ink)] flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D95732] shrink-0" />
+                  <span className="truncate font-medium">{genStage}...</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCancelGeneration}
+                  className="p-1 rounded-lg hover:bg-[#E8D8CA]/60 text-[var(--ink-secondary)] hover:text-[#D95732] cursor-pointer shrink-0"
+                  title="Cancel generation"
+                  aria-label="Cancel generation"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <LiquidWaveButton
               type="button"
               disabled={generating || documents.length === 0}
               onClick={handleGenerateSummary}
-              icon={Sparkles}
+              icon={generating ? Loader2 : Sparkles}
               className="w-full"
             >
               {generating ? 'Generating Guide...' : 'Generate Notes'}

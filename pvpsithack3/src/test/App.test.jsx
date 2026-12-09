@@ -17,6 +17,7 @@ import { QuizStudioPage } from '../pages/QuizStudioPage';
 import { FlashcardsPage } from '../pages/FlashcardsPage';
 import { SettingsPage } from '../pages/PersonalPages';
 import { DocumentsPage } from '../pages/DocumentsPage';
+import { NotebooksPage } from '../pages/NotebooksPage';
 
 beforeEach(() => {
   global.fetch = vi.fn(() =>
@@ -666,5 +667,135 @@ describe('PDFGPT — Warm Editorial Research Studio Frontend', () => {
     const merged = await uploadStableDocuments({ fileList: batchFiles, subject: 'Workshop' });
     expect(global.fetch).toHaveBeenCalledTimes(2);
     expect(merged.uploaded).toHaveLength(4);
+  });
+
+  it('NotebooksPage surfaces Study Guide errors visibly, streams progress stages, saves note to active notebook, and switches to Markdown preview', async () => {
+    localStorage.setItem('workshopnotes_token', 'tok-nb-test');
+    let failGeneration = true;
+
+    global.fetch = vi.fn((url, init) => {
+      const u = String(url);
+      if (u.includes('/auth/me')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ user: { id: 'u1', full_name: 'Student', email: 's@example.com' } }),
+        });
+      }
+      if (u.includes('/health')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ status: 'healthy' }),
+        });
+      }
+      if (u.includes('/notebooks?') || u.endsWith('/notebooks')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () =>
+            Promise.resolve({
+              items: [{ id: 'nb-1', title: 'Exam Binder', subject: 'ML', folder: 'Finals', note_count: 0 }],
+            }),
+        });
+      }
+      if (u.includes('/documents?status=ready')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ items: [{ id: 'doc-1', title: 'Lecture 1 PDF', status: 'ready' }] }),
+        });
+      }
+      if (u.includes('/notebooks/nb-1/notes')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ items: [] }),
+        });
+      }
+      if (u.includes('/summaries/generate/stream') && init?.method === 'POST') {
+        if (failGeneration) {
+          return Promise.resolve({
+            ok: false,
+            status: 429,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: () => Promise.resolve({ detail: 'Groq quota limit reached temporarily.' }),
+          });
+        }
+        const sseText = [
+          'event: stage\ndata: {"stage":"retrieving","label":"Retrieving source documents"}\n\n',
+          'event: stage\ndata: {"stage":"generating","label":"Generating study material"}\n\n',
+          'event: result\ndata: ' +
+            JSON.stringify({
+              title: 'Study Guide: Lecture 1 PDF',
+              content: '## Core Takeaways\nGradient descent minimizes MSE [Source 1].',
+              model_used: 'openai/gpt-oss-120b',
+              is_fallback: false,
+              saved_note: {
+                id: 'note-gen-1',
+                notebook_id: 'nb-1',
+                title: 'Study Guide: Lecture 1 PDF',
+                content: '## Core Takeaways\nGradient descent minimizes MSE [Source 1].',
+                note_type: 'study_guide',
+              },
+            }) +
+            '\n\n',
+        ].join('');
+        const enc = new TextEncoder().encode(sseText);
+        let sent = false;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/event-stream' }),
+          body: {
+            getReader: () => ({
+              read: () => {
+                if (!sent) {
+                  sent = true;
+                  return Promise.resolve({ done: false, value: enc });
+                }
+                return Promise.resolve({ done: true, value: undefined });
+              },
+            }),
+          },
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve({}),
+      });
+    });
+
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <MemoryRouter>
+            <NotebooksPage />
+          </MemoryRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('Exam Binder')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Lecture 1 PDF')).toBeInTheDocument());
+
+    const genBtn = screen.getByRole('button', { name: 'Generate Notes' });
+    fireEvent.click(genBtn);
+    await waitFor(() => expect(screen.getByText(/Groq quota limit reached/i)).toBeInTheDocument());
+
+    // Now succeed -> updates note list, renders in Markdown preview immediately
+    failGeneration = false;
+    fireEvent.click(genBtn);
+    await waitFor(() => expect(screen.getByText(/Gradient descent minimizes MSE/i)).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(screen.getAllByText('Study Guide: Lecture 1 PDF').length).toBeGreaterThanOrEqual(1);
+    localStorage.removeItem('workshopnotes_token');
   });
 });

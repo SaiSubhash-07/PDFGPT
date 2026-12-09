@@ -24,6 +24,7 @@ const TIMEOUT_PROFILES = {
   poll: 20000,
   auth: 25000,
   upload: 180000,
+  summary: 180000,
   stream: 120000,
   default: 45000,
 };
@@ -83,6 +84,7 @@ function resolveTimeoutMs(path, method, explicitTimeoutMs) {
   if (cleanPath === '/health') return TIMEOUT_PROFILES.health;
   if (cleanPath.startsWith('/auth/')) return TIMEOUT_PROFILES.auth;
   if (cleanPath === '/documents/upload') return TIMEOUT_PROFILES.upload;
+  if (cleanPath.startsWith('/summaries/generate')) return TIMEOUT_PROFILES.summary;
   if (cleanPath === '/chat/stream') return TIMEOUT_PROFILES.stream;
   if (method === 'GET' && (cleanPath === '/documents' || cleanPath === '/notifications')) {
     return TIMEOUT_PROFILES.poll;
@@ -597,10 +599,7 @@ export function createSequentialPoller({
   };
 }
 
-/**
- * Streams Server-Sent Events from POST /api/chat/stream with AbortController + timeout support.
- */
-export async function streamChatSSE(payload, handlers, externalSignal, options = {}) {
+async function streamSSEEndpoint(endpointPath, payload, handlers, externalSignal, options = {}) {
   if (!IS_API_CONFIGURED) {
     throw createApiError('Production API URL is not configured (VITE_API_BASE_URL missing on Vercel).', {
       status: 0,
@@ -608,13 +607,16 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
     });
   }
   const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const { timeoutMs = TIMEOUT_PROFILES.stream } = options;
+  const {
+    timeoutMs = TIMEOUT_PROFILES.stream,
+    timeoutMessage = 'AI stream timed out. Please retry your request.',
+  } = options;
   const { signal, didTimeout, cleanup } = createCombinedSignal(externalSignal, timeoutMs);
 
   const token = getAuthToken();
   let res;
   try {
-    res = await fetch(`${API_BASE}/chat/stream`, {
+    res = await fetch(`${API_BASE}${endpointPath}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -635,7 +637,7 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
       const apiErr = await buildApiError(res);
       recordDiagnostic({
         method: 'POST',
-        endpoint: '/chat/stream',
+        endpoint: endpointPath,
         durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
         status: apiErr.status,
         retries: 0,
@@ -687,7 +689,7 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
     }
     recordDiagnostic({
       method: 'POST',
-      endpoint: '/chat/stream',
+      endpoint: endpointPath,
       durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
       status: res.status,
       retries: 0,
@@ -699,11 +701,11 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
     }
     const normalized = normalizeNetworkError(err, didTimeout());
     if (normalized.category === 'TIMEOUT') {
-      normalized.message = 'AI stream timed out. Please retry your question.';
+      normalized.message = timeoutMessage;
     }
     recordDiagnostic({
       method: 'POST',
-      endpoint: '/chat/stream',
+      endpoint: endpointPath,
       durationMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime,
       status: normalized.status || 0,
       retries: 0,
@@ -713,4 +715,24 @@ export async function streamChatSSE(payload, handlers, externalSignal, options =
   } finally {
     cleanup();
   }
+}
+
+/**
+ * Streams Server-Sent Events from POST /api/chat/stream with AbortController + timeout support.
+ */
+export async function streamChatSSE(payload, handlers, externalSignal, options = {}) {
+  return streamSSEEndpoint('/chat/stream', payload, handlers, externalSignal, {
+    timeoutMs: options.timeoutMs || TIMEOUT_PROFILES.stream,
+    timeoutMessage: 'AI stream timed out. Please retry your question.',
+  });
+}
+
+/**
+ * Streams real stage updates & generated Study Guide from POST /api/summaries/generate/stream.
+ */
+export async function streamSummarySSE(payload, handlers, externalSignal, options = {}) {
+  return streamSSEEndpoint('/summaries/generate/stream', payload, handlers, externalSignal, {
+    timeoutMs: options.timeoutMs || TIMEOUT_PROFILES.summary,
+    timeoutMessage: 'Study guide generation timed out. Try fewer documents or Retry.',
+  });
 }

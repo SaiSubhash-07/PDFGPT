@@ -1,14 +1,18 @@
+from datetime import datetime, timezone
 import json
+import queue
+import threading
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sse_starlette.sse import EventSourceResponse
 
 from app.core.security import check_and_increment_ai_quota, get_current_user
-from app.db.database import get_db
+from app.db.database import SessionLocal, get_db
 from app.db.models import Bookmark, Document, Note, Notebook, User
-from app.services.agents import generate_summary_or_guide
+from app.services.agents import SummaryValidationError, generate_summary_or_guide
 
 router = APIRouter(prefix="/api", tags=["Notebooks, Summaries & Bookmarks"])
 
@@ -252,43 +256,119 @@ def export_notebook(
     )
 
 
+def _verify_target_notebook(db: Session, user_id: str, notebook_id: Optional[str]) -> Optional[Notebook]:
+    if not notebook_id:
+        return None
+    nb = db.query(Notebook).filter(Notebook.id == notebook_id, Notebook.user_id == user_id).first()
+    if not nb:
+        raise HTTPException(status_code=404, detail="Selected notebook not found.")
+    return nb
+
+
+def _persist_generated_note(
+    db: Session,
+    user: User,
+    payload: SummaryRequest,
+    res: dict,
+) -> Optional[dict]:
+    if not payload.save_to_notebook_id:
+        return None
+    nb = (
+        db.query(Notebook)
+        .filter(Notebook.id == payload.save_to_notebook_id, Notebook.user_id == user.id)
+        .first()
+    )
+    if not nb:
+        raise HTTPException(status_code=404, detail="Selected notebook not found.")
+    doc_id = payload.document_ids[0] if payload.document_ids else (res.get("citations") or [{}])[0].get("document_id")
+    note = Note(
+        notebook_id=nb.id,
+        user_id=user.id,
+        document_id=doc_id,
+        title=res["title"][:240],
+        content=res["content"],
+        note_type=payload.summary_type,
+        tags_json=json.dumps(["ai-generated", payload.summary_type]),
+    )
+    nb.updated_at = datetime.now(timezone.utc)
+    db.add(note)
+    db.commit()
+    db.refresh(note)
+    return _serialize_note(note)
+
+
 @router.post("/summaries/generate")
 def generate_summary(
     payload: SummaryRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    _verify_target_notebook(db, current_user.id, payload.save_to_notebook_id)
     check_and_increment_ai_quota(db, current_user)
-    res = generate_summary_or_guide(
-        db=db,
-        user=current_user,
-        document_ids=payload.document_ids,
-        summary_type=payload.summary_type,
-        topic_focus=payload.topic_focus,
-    )
-    saved_note = None
-    if payload.save_to_notebook_id:
-        nb = (
-            db.query(Notebook)
-            .filter(Notebook.id == payload.save_to_notebook_id, Notebook.user_id == current_user.id)
-            .first()
+    try:
+        res = generate_summary_or_guide(
+            db=db,
+            user=current_user,
+            document_ids=payload.document_ids,
+            summary_type=payload.summary_type,
+            topic_focus=payload.topic_focus,
         )
-        if nb:
-            note = Note(
-                notebook_id=nb.id,
-                user_id=current_user.id,
-                document_id=payload.document_ids[0] if payload.document_ids else None,
-                title=res["title"][:240],
-                content=res["content"],
-                note_type=payload.summary_type,
-                tags_json=json.dumps(["ai-generated", payload.summary_type]),
-            )
-            db.add(note)
-            db.commit()
-            db.refresh(note)
-            saved_note = _serialize_note(note)
-    res["saved_note"] = saved_note
+    except SummaryValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    res["saved_note"] = _persist_generated_note(db, current_user, payload, res)
     return res
+
+
+@router.post("/summaries/generate/stream")
+def generate_summary_stream(
+    payload: SummaryRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _verify_target_notebook(db, current_user.id, payload.save_to_notebook_id)
+    check_and_increment_ai_quota(db, current_user)
+    user_id = current_user.id
+    req_data = payload.model_copy()
+
+    def event_generator():
+        q: queue.Queue = queue.Queue()
+
+        def worker():
+            worker_db = SessionLocal()
+            try:
+                worker_user = worker_db.query(User).filter(User.id == user_id).first()
+                res = generate_summary_or_guide(
+                    db=worker_db,
+                    user=worker_user,
+                    document_ids=req_data.document_ids,
+                    summary_type=req_data.summary_type,
+                    topic_focus=req_data.topic_focus,
+                    progress_cb=lambda stage, label: q.put(("stage", {"stage": stage, "label": label})),
+                )
+                if req_data.save_to_notebook_id:
+                    q.put(("stage", {"stage": "saving", "label": "Saving notebook"}))
+                res["saved_note"] = _persist_generated_note(worker_db, worker_user, req_data, res)
+                q.put(("result", res))
+            except SummaryValidationError as exc:
+                q.put(("error", {"detail": str(exc), "status": exc.status_code}))
+            except HTTPException as exc:
+                q.put(("error", {"detail": str(exc.detail), "status": exc.status_code}))
+            except Exception as exc:
+                q.put(("error", {"detail": f"Study guide generation failed: {exc}", "status": 500}))
+            finally:
+                worker_db.close()
+                q.put(("__eof__", None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        while True:
+            evt_type, evt_data = q.get()
+            if evt_type == "__eof__":
+                break
+            yield {"event": evt_type, "data": json.dumps(evt_data)}
+
+    return EventSourceResponse(event_generator())
 
 
 @router.get("/bookmarks")

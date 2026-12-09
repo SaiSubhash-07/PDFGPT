@@ -671,3 +671,160 @@ def test_faiss_recovers_from_corrupted_meta_and_saves_atomically(tmp_path):
     assert not list((tmp_path / "faiss_corrupt").glob("*.tmp"))
 
 
+def test_study_guide_generator_modes_large_pdf_fallback_and_stream(client, monkeypatch):
+    import fitz
+    from app.db.database import SessionLocal
+    from app.db.models import Document
+    from app.services.groq_client import GroqClientService, GroqServiceError
+
+    headers, user = _register_and_headers(client, "study_guide_tester@example.com", "Guide Tester")
+
+    # Build a 22-page multi-chapter PDF + 1 TXT note to verify multi-doc & whole-PDF stratified coverage
+    pdf_doc = fitz.open()
+    for pno in range(1, 23):
+        page = pdf_doc.new_page()
+        page.insert_text(
+            (72, 72),
+            (
+                f"Chapter {pno}: Core Architecture on Page {pno}.\n"
+                f"Definition {pno}: Gradient optimization minimizes loss L = (y - y_hat)^2.\n"
+                f"Formula {pno}: theta_next = theta - eta * grad_L across batch size B."
+            ),
+        )
+    large_pdf = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[
+            ("files", ("multi_chapter_ml.pdf", large_pdf, "application/pdf")),
+            ("files", ("summary_companion.txt", b"Companion note on Transformer attention formula softmax(QK^T/sqrt(d_k))V.", "text/plain")),
+        ],
+    )
+    assert up.status_code == 200
+    doc_ids = [d["id"] for d in up.json()["uploaded"]]
+    _wait_for_docs_ready(client, headers, doc_ids)
+
+    nb = client.post(
+        "/api/notebooks",
+        headers=headers,
+        json={"title": "Exam Prep Binder", "subject": "ML", "folder": "Finals"},
+    ).json()
+
+    # 1. Ownership / unready / missing notebook validations
+    bad_doc = client.post(
+        "/api/summaries/generate",
+        headers=headers,
+        json={"document_ids": ["nonexistent-doc-id"], "summary_type": "revision_notes"},
+    )
+    assert bad_doc.status_code == 404
+
+    with SessionLocal() as db:
+        row = db.query(Document).filter(Document.id == doc_ids[0]).first()
+        row.status = "processing"
+        db.commit()
+    unready_res = client.post(
+        "/api/summaries/generate",
+        headers=headers,
+        json={"document_ids": [doc_ids[0]], "summary_type": "revision_notes"},
+    )
+    assert unready_res.status_code == 400
+    with SessionLocal() as db:
+        row = db.query(Document).filter(Document.id == doc_ids[0]).first()
+        row.status = "ready"
+        db.commit()
+
+    # 2. All 3 modes with mocked Groq checking prefer_fast vs primary + whole-PDF section synthesis + empty check
+    calls = []
+
+    def fake_complete(self, messages, prefer_fast=False, **kwargs):
+        calls.append({"prefer_fast": prefer_fast, "user_prompt": messages[-1]["content"]})
+        if "revision" in messages[0]["content"].lower():
+            return ("## Topic Headings\n- Gradient Descent [Source 1]\n\n## Important Definitions\nLoss function [Source 2].\n\n## Exam-Focused Takeaways\nReview learning rate.", "openai/gpt-oss-20b")
+        if "formula" in messages[0]["content"].lower():
+            return ("## Important Concepts\nSquared error [Source 1].\n\n## Formula Explanations\n$$L = (y - \\hat{y})^2$$ [Source 1]\n\n## Variable Definitions\n$y$: target.", "openai/gpt-oss-120b")
+        return ("## Chapter Overview\nCovered early through page 22 concepts [Source 1] [Source 12].\n\n| Concept | Detail |\n| --- | --- |\n| Loss | MSE [Source 1] |\n\n## Practice Questions\n1. Explain gradient update.", "openai/gpt-oss-120b")
+
+    monkeypatch.setattr(GroqClientService, "is_configured", property(lambda self: True))
+    monkeypatch.setattr(GroqClientService, "complete", fake_complete)
+
+    rev = client.post(
+        "/api/summaries/generate",
+        headers=headers,
+        json={"document_ids": doc_ids, "summary_type": "revision_notes", "topic_focus": "gradient", "save_to_notebook_id": nb["id"]},
+    )
+    assert rev.status_code == 200
+    rev_data = rev.json()
+    assert rev_data["is_fallback"] is False
+    assert rev_data["saved_note"]["notebook_id"] == nb["id"]
+    assert "Source References" in rev_data["content"]
+    assert calls[0]["prefer_fast"] is True
+
+    kf = client.post(
+        "/api/summaries/generate",
+        headers=headers,
+        json={"document_ids": doc_ids, "summary_type": "key_formulas", "save_to_notebook_id": nb["id"]},
+    )
+    assert kf.status_code == 200
+    assert "$$L =" in kf.json()["content"]
+    assert calls[1]["prefer_fast"] is False
+
+    # Large PDF study guide hits early, middle, and page 22 in citations + bounded section calls
+    calls.clear()
+    sg = client.post(
+        "/api/summaries/generate",
+        headers=headers,
+        json={"document_ids": [doc_ids[0]], "summary_type": "study_guide", "save_to_notebook_id": nb["id"]},
+    )
+    assert sg.status_code == 200
+    sg_pages = {c["page_number"] for c in sg.json()["citations"]}
+    assert min(sg_pages) == 1
+    assert max(sg_pages) >= 20
+    assert len(calls) >= 2  # section-by-section synthesis triggered cleanly
+
+    # 3. Groq failure cases -> genuine labeled extractive fallback (rate_limit, empty_response, timeout, invalid_credentials)
+    for err_kind in ("rate_limit", "empty_response", "timeout", "invalid_credentials"):
+        monkeypatch.setattr(
+            GroqClientService,
+            "complete",
+            lambda self, *a, _ek=err_kind, **kw: (_ for _ in ()).throw(GroqServiceError(f"Sim {_ek}", error_kind=_ek)),
+        )
+        fb = client.post(
+            "/api/summaries/generate",
+            headers=headers,
+            json={"document_ids": [doc_ids[0]], "summary_type": "study_guide", "save_to_notebook_id": nb["id"]},
+        )
+        assert fb.status_code == 200
+        fb_json = fb.json()
+        assert fb_json["is_fallback"] is True
+        assert fb_json["fallback_reason"] == err_kind
+        assert "Extractive RAG Fallback Notice" in fb_json["content"]
+        assert fb_json["saved_note"]["notebook_id"] == nb["id"]
+
+    # 4. SSE /summaries/generate/stream emits truthful stages & saves note cleanly
+    monkeypatch.setattr(GroqClientService, "complete", fake_complete)
+    stream_res = client.post(
+        "/api/summaries/generate/stream",
+        headers=headers,
+        json={"document_ids": doc_ids, "summary_type": "revision_notes", "save_to_notebook_id": nb["id"]},
+    )
+    assert stream_res.status_code == 200
+    body_text = stream_res.text
+    for expected_stage in (
+        "Retrieving source documents",
+        "Extracting relevant concepts",
+        "Generating study material",
+        "Formatting notes",
+        "Saving notebook",
+    ):
+        assert expected_stage in body_text
+    assert "event: result" in body_text
+
+    # Confirm notes are persisted in target notebook
+    nb_notes = client.get(f"/api/notebooks/{nb['id']}/notes", headers=headers)
+    assert nb_notes.status_code == 200
+    assert len(nb_notes.json()["items"]) == 8
+
+
+

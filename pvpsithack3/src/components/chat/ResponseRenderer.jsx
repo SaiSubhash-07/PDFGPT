@@ -18,10 +18,12 @@ const MATH_SAFE_SCHEMA = {
 
 function CodeBlock({ inline, className, children, ...props }) {
   const [copied, setCopied] = useState(false);
-  const codeText = String(children).replace(/\n$/, '');
+  const rawText = String(children);
+  const codeText = rawText.replace(/\n$/, '');
   const langMatch = /language-(\w+)/.exec(className || '');
+  const isInline = inline !== undefined ? Boolean(inline) : !langMatch && !rawText.includes('\n');
 
-  if (inline) {
+  if (isInline) {
     return (
       <code
         className="px-1.5 py-0.5 rounded bg-[#E8D8CA]/60 dark:bg-[#2D2923] text-[var(--ink)] text-[0.86em] font-mono border border-[var(--border-neutral)]"
