@@ -52,11 +52,20 @@ class Settings(BaseSettings):
     GROQ_TIMEOUT_SECONDS: int = 45
     AI_DAILY_REQUEST_LIMIT: int = 500
 
+    # Deployment Memory Profile ("full" | "lite")
+    MEMORY_PROFILE: str = "full"
+    LOW_MEMORY_MODE: bool = False
+
     # Embeddings & RAG
+    EMBEDDING_BACKEND: str = "sentence_transformers"  # sentence_transformers | onnx
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+    ONNX_EMBEDDING_REPO: str = "Xenova/bge-small-en-v1.5"
+    ONNX_EMBEDDING_FILE: str = "onnx/model_quantized.onnx"
+    EMBEDDING_DIMENSION: int = 384
     EMBEDDING_BATCH_SIZE: int = 8
     EMBEDDING_CPU_THREADS: int = 2
     EMBEDDING_WARMUP_ON_STARTUP: bool = True
+    CHROMA_ENABLED: bool = True
     RERANKER_ENABLED: bool = False
     RERANKER_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     DEFAULT_CHUNK_SIZE: int = 750
@@ -82,6 +91,29 @@ class Settings(BaseSettings):
 
     def model_post_init(self, __context) -> None:
         self.APP_PUBLIC_ORIGIN = self.APP_PUBLIC_ORIGIN.strip().rstrip("/")
+        is_lite = self.LOW_MEMORY_MODE or self.MEMORY_PROFILE.strip().lower() in {"lite", "low_memory", "render_free"}
+        if is_lite:
+            self.MEMORY_PROFILE = "lite"
+            self.LOW_MEMORY_MODE = True
+            if "EMBEDDING_BACKEND" not in self.model_fields_set:
+                self.EMBEDDING_BACKEND = "onnx"
+            if "CHROMA_ENABLED" not in self.model_fields_set:
+                self.CHROMA_ENABLED = False
+            if "RERANKER_ENABLED" not in self.model_fields_set:
+                self.RERANKER_ENABLED = False
+            if "EMBEDDING_BATCH_SIZE" not in self.model_fields_set:
+                self.EMBEDDING_BATCH_SIZE = 4
+            if "EMBEDDING_CPU_THREADS" not in self.model_fields_set:
+                self.EMBEDDING_CPU_THREADS = 1
+            if "EMBEDDING_WARMUP_ON_STARTUP" not in self.model_fields_set:
+                self.EMBEDDING_WARMUP_ON_STARTUP = False
+            if "INGESTION_CONCURRENCY" not in self.model_fields_set:
+                self.INGESTION_CONCURRENCY = 1
+            if "PDF_TABLE_EXTRACTION_MAX_PAGES" not in self.model_fields_set:
+                self.PDF_TABLE_EXTRACTION_MAX_PAGES = 15
+            if "OCR_ENABLED" not in self.model_fields_set:
+                self.OCR_ENABLED = False
+
         data_root = Path(self.DATA_DIR)
         if self.DATA_DIR != "./data":
             if self.DATABASE_URL == "sqlite:///./data/workshopnotes.db":

@@ -6,8 +6,6 @@ import re
 import shutil
 from typing import Any, Dict, List
 
-import pandas as pd
-
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -378,34 +376,68 @@ def _parse_pptx(file_path: Path):
 
 
 def _parse_csv(file_path: Path):
-    df = pd.read_csv(file_path)
-    meta = {"rows": int(len(df)), "columns": list(df.columns)}
+    import csv
+    import statistics
+
+    with file_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        all_rows = list(csv.reader(fh))
+
+    if not all_rows:
+        return [ExtractedPage(page_number=1, text="Empty CSV file.")], {"rows": 0, "columns": []}
+
+    headers = [str(c).strip() or f"col_{i + 1}" for i, c in enumerate(all_rows[0])]
+    data_rows = all_rows[1:]
+    meta = {"rows": len(data_rows), "columns": headers}
     summary_lines = [
-        f"# Dataset Overview ({len(df)} rows, {len(df.columns)} columns)",
-        "Columns: " + ", ".join(str(c) for c in df.columns),
+        f"# Dataset Overview ({len(data_rows)} rows, {len(headers)} columns)",
+        "Columns: " + ", ".join(headers),
     ]
-    numeric_cols = df.select_dtypes(include="number").columns.tolist()
-    if numeric_cols:
-        stats = df[numeric_cols].describe().round(3)
+
+    # Lightweight numeric summary without loading pandas
+    stats_rows = [["Metric", *headers]]
+    numeric_cols_found = False
+    counts_row = ["count"]
+    means_row = ["mean"]
+    mins_row = ["min"]
+    maxs_row = ["max"]
+    for col_idx in range(len(headers)):
+        nums = []
+        for r in data_rows:
+            if col_idx < len(r):
+                try:
+                    nums.append(float(r[col_idx]))
+                except (TypeError, ValueError):
+                    pass
+        if nums and len(nums) >= max(1, len(data_rows) // 2):
+            numeric_cols_found = True
+            counts_row.append(str(len(nums)))
+            means_row.append(str(round(statistics.mean(nums), 3)))
+            mins_row.append(str(round(min(nums), 3)))
+            maxs_row.append(str(round(max(nums), 3)))
+        else:
+            counts_row.append("-")
+            means_row.append("-")
+            mins_row.append("-")
+            maxs_row.append("-")
+
+    if numeric_cols_found:
         summary_lines.append("## Summary Statistics")
-        rows = [["Metric", *stats.columns.tolist()]]
-        for idx_name, row in stats.iterrows():
-            rows.append([str(idx_name), *[str(v) for v in row.tolist()]])
-        summary_lines.append(_table_to_markdown(rows))
+        stats_rows.extend([counts_row, means_row, mins_row, maxs_row])
+        summary_lines.append(_table_to_markdown(stats_rows))
 
     pages: List[ExtractedPage] = []
     chunk_rows = 30
-    for page_idx, start in enumerate(range(0, max(1, len(df)), chunk_rows), start=1):
-        sub = df.iloc[start : start + chunk_rows]
-        rows = [sub.columns.astype(str).tolist()] + sub.astype(str).values.tolist()
+    for page_idx, start in enumerate(range(0, max(1, len(data_rows)), chunk_rows), start=1):
+        sub_rows = data_rows[start : start + chunk_rows]
+        rows = [headers] + [[str(c) for c in r] for r in sub_rows]
         md_table = _table_to_markdown(rows)
-        text = "\n\n".join(summary_lines) if page_idx == 1 else f"Rows {start + 1} to {start + len(sub)}"
+        text = "\n\n".join(summary_lines) if page_idx == 1 else f"Rows {start + 1} to {start + len(sub_rows)}"
         pages.append(
             ExtractedPage(
                 page_number=page_idx,
                 text=text,
                 tables=[md_table] if md_table else [],
-                section_hint=f"CSV Rows {start + 1}-{start + len(sub)}",
+                section_hint=f"CSV Rows {start + 1}-{start + len(sub_rows)}",
             )
         )
     return pages, meta

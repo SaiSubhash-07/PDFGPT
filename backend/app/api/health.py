@@ -33,10 +33,12 @@ def health_check(db: Session = Depends(get_db)):
         "groq_configured": groq.is_configured,
         "groq_primary_model": settings.GROQ_PRIMARY_MODEL,
         "groq_fast_model": settings.GROQ_FAST_MODEL,
-        "embedding_model": settings.EMBEDDING_MODEL,
+        "memory_profile": settings.MEMORY_PROFILE,
+        "low_memory_mode": settings.LOW_MEMORY_MODE,
+        "embedding_model": get_embedding_service().model_name,
         "embedding_status": get_embedding_service().get_status(),
         "ingestion_worker": get_ingestion_worker_status(),
-        "vector_engines": ["faiss", "chromadb"],
+        "vector_engines": ["faiss", "chromadb"] if settings.CHROMA_ENABLED else ["faiss"],
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 

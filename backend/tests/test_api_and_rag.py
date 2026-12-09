@@ -28,7 +28,7 @@ def _wait_for_docs_ready(client, headers: dict, expected_ids=None, timeout_s: fl
             failed = [d for d in target if d["status"] == "failed"]
             if failed:
                 raise AssertionError(f"Ingestion failed unexpectedly: {failed}")
-        time.sleep(0.15)
+        time.sleep(0.4)
     raise AssertionError("Timed out waiting for durable ingestion worker to finish.")
 
 
@@ -597,6 +597,39 @@ def test_upload_validation_failed_recovery_crash_recovery_and_embedding_batches(
     assert np.isfinite(vecs).all()
     assert seen_progress == [(2, 5), (4, 5), (5, 5)]
     assert embedder.get_status()["state"] == "ready"
+
+
+def test_low_memory_profile_lazy_cleanup_and_pandas_free_csv(tmp_path):
+    from app.core.config import Settings
+    from app.rag.embeddings import EmbeddingService
+    from app.rag.parser import parse_document
+    from app.rag.vector_store import UnifiedVectorEngine
+
+    # Verify MEMORY_PROFILE=lite defaults for 512MB Render Free
+    lite = Settings(_env_file=None, MEMORY_PROFILE="lite", DATA_DIR=str(tmp_path / "lite"))
+    assert lite.LOW_MEMORY_MODE is True
+    assert lite.EMBEDDING_BACKEND == "onnx"
+    assert lite.CHROMA_ENABLED is False
+    assert lite.EMBEDDING_BATCH_SIZE == 4
+    assert lite.EMBEDDING_CPU_THREADS == 1
+    assert lite.EMBEDDING_WARMUP_ON_STARTUP is False
+    assert lite.OCR_ENABLED is False
+
+    # Verify cleanup of nonexistent indexes never triggers embedding model load
+    fresh_emb = EmbeddingService()
+    assert fresh_emb.get_status()["state"] == "idle"
+    vec_engine = UnifiedVectorEngine(dimension=fresh_emb.known_dimension, chroma_enabled=False)
+    assert vec_engine.chroma is None
+    vec_engine.delete_document("nonexistent_user", "nonexistent_doc")
+    assert fresh_emb.get_status()["state"] == "idle"
+
+    # Verify stdlib CSV parsing extracts schema, numeric stats, and table markdown cleanly
+    csv_src = (SAMPLE_DIR / "03_Model_Benchmarks.csv")
+    parsed_csv = parse_document(csv_src, "03_Model_Benchmarks.csv", "text/csv")
+    assert parsed_csv.page_count == 1
+    assert "384" in parsed_csv.pages[0].tables[0]
+    assert "Summary Statistics" in parsed_csv.pages[0].text
+
 
 
 

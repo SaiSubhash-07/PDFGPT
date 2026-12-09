@@ -169,6 +169,9 @@ class FAISSVectorStore(BaseVectorStore):
             return hits
 
     def delete_document(self, user_id: str, document_id: str) -> None:
+        idx_path, meta_path = self._user_paths(user_id)
+        if not idx_path.exists() or not meta_path.exists():
+            return
         with self._lock:
             index, records = self._load_user_index(user_id)
             if not records:
@@ -290,14 +293,15 @@ class ChromaVectorStore(BaseVectorStore):
 
 class UnifiedVectorEngine:
     """
-    Coordinates FAISS (fast local cosine similarity) and ChromaDB (persistent metadata filtering)
+    Coordinates FAISS (fast local cosine similarity) and optional ChromaDB (persistent metadata filtering)
     through the shared BaseVectorStore interface while computing embeddings only once.
     """
 
-    def __init__(self, dimension: int = 384) -> None:
+    def __init__(self, dimension: int = 384, chroma_enabled: Optional[bool] = None) -> None:
         settings = get_settings()
+        use_chroma = settings.CHROMA_ENABLED if chroma_enabled is None else chroma_enabled
         self.faiss = FAISSVectorStore(settings.FAISS_DIR, dimension=dimension)
-        self.chroma = ChromaVectorStore(settings.CHROMA_DIR)
+        self.chroma = ChromaVectorStore(settings.CHROMA_DIR) if use_chroma else None
 
     def index_chunks(
         self,
@@ -308,9 +312,9 @@ class UnifiedVectorEngine:
         embeddings: np.ndarray,
         metadatas: List[Dict[str, Any]],
     ) -> None:
-        # Both engines receive the exact same precomputed embedding matrix (no duplicate embedding)
         self.faiss.add_chunks(user_id, document_id, chunk_ids, texts, embeddings, metadatas)
-        self.chroma.add_chunks(user_id, document_id, chunk_ids, texts, embeddings, metadatas)
+        if self.chroma is not None:
+            self.chroma.add_chunks(user_id, document_id, chunk_ids, texts, embeddings, metadatas)
 
     def search(
         self,
@@ -320,12 +324,11 @@ class UnifiedVectorEngine:
         document_ids: Optional[List[str]] = None,
         engine: str = "hybrid",
     ) -> List[VectorSearchHit]:
-        if engine == "faiss":
+        if engine == "faiss" or self.chroma is None:
             return self.faiss.search(user_id, query_embedding, top_k, document_ids)
         if engine == "chroma":
             return self.chroma.search(user_id, query_embedding, top_k, document_ids)
 
-        # Hybrid: use Chroma for metadata-filtered queries and FAISS for ultra-fast local search, merging unique hits
         chroma_hits = self.chroma.search(user_id, query_embedding, top_k, document_ids)
         faiss_hits = self.faiss.search(user_id, query_embedding, top_k, document_ids)
         merged: Dict[str, VectorSearchHit] = {}
@@ -337,12 +340,14 @@ class UnifiedVectorEngine:
 
     def delete_document(self, user_id: str, document_id: str) -> None:
         self.faiss.delete_document(user_id, document_id)
-        self.chroma.delete_document(user_id, document_id)
+        if self.chroma is not None:
+            self.chroma.delete_document(user_id, document_id)
 
 
 @lru_cache
 def get_vector_engine() -> UnifiedVectorEngine:
     from app.rag.embeddings import get_embedding_service
 
-    dim = get_embedding_service().dimension
+    # Use configured/known dimension so vector index setup/cleanup NEVER forces model loading
+    dim = get_embedding_service().known_dimension
     return UnifiedVectorEngine(dimension=dim)

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import gc
 import json
 import logging
 from pathlib import Path
@@ -174,11 +175,12 @@ def process_document_ingestion(
         db.commit()
 
         _check_deadline("chunking")
-        _touch_job(db, job, "processing", 40, "chunking", "Creating heading-aware parent-child & table chunks...")
+        _touch_job(db, job, "processing", 30, "chunking", "Creating heading-aware parent-child & table chunks...")
         chunks = chunk_document_pages(parsed.pages, chunk_size=c_size, chunk_overlap=c_overlap)
         chunks_for_kg = chunks
+        del parsed
 
-        # Reconcile/clear prior partial chunks or vector indexes cleanly for idempotency
+        # Reconcile/clear prior partial chunks or vector indexes cleanly without loading embedding weights
         _cleanup_partial_index(db, doc.user_id, doc.id)
 
         db_chunks = []
@@ -223,19 +225,31 @@ def process_document_ingestion(
         db.bulk_save_objects(db_chunks)
         doc.chunk_count = len(db_chunks)
         db.commit()
+        del db_chunks
+
+        _check_deadline("initializing_embeddings")
+        embedder = get_embedding_service()
+        _touch_job(
+            db,
+            job,
+            "processing",
+            42,
+            "initializing_embeddings",
+            f"Initializing {embedder.backend_name.upper()} embedding engine...",
+        )
+        embedder._load_model()
 
         _check_deadline("embedding")
-        _touch_job(db, job, "processing", 55, "embedding", f"Generating embeddings for {len(index_texts)} passages...")
-        embedder = get_embedding_service()
+        _touch_job(db, job, "processing", 52, "embedding", f"Generating embeddings for {len(index_texts)} passages...")
 
         def _on_embed_progress(done: int, total: int) -> None:
             _check_deadline("embedding")
-            pct = 55 + int(27 * (done / max(1, total)))
+            pct = 52 + int(32 * (done / max(1, total)))
             _touch_job(
                 db,
                 job,
                 "processing",
-                min(82, pct),
+                min(84, pct),
                 "embedding",
                 f"Embedded {done}/{total} passages...",
             )
@@ -245,7 +259,8 @@ def process_document_ingestion(
             raise RuntimeError("Embedding output count mismatch against chunk count.")
 
         _check_deadline("indexing")
-        _touch_job(db, job, "processing", 86, "indexing", "Indexing vectors into FAISS & ChromaDB...")
+        target_label = "FAISS & ChromaDB" if settings.CHROMA_ENABLED else "FAISS"
+        _touch_job(db, job, "processing", 88, "indexing", f"Indexing vectors into {target_label}...")
         vector_engine = get_vector_engine()
         vector_engine.index_chunks(
             user_id=doc.user_id,
@@ -255,6 +270,11 @@ def process_document_ingestion(
             embeddings=embeddings,
             metadatas=index_metas,
         )
+        del embeddings
+        del index_texts
+        del index_metas
+        if settings.LOW_MEMORY_MODE:
+            gc.collect()
 
         # Readiness guarantee: verify persisted chunks exist before marking READY
         persisted_count = (
@@ -268,20 +288,25 @@ def process_document_ingestion(
         doc.status = "ready"
         doc.error_message = None
         job.kg_status = "pending"
+        indexed_count = (
+            db.query(DocumentChunk)
+            .filter(DocumentChunk.document_id == doc.id, DocumentChunk.chunk_type.in_(["child", "table"]))
+            .count()
+        )
         _touch_job(
             db,
             job,
             "ready",
             100,
             "completed",
-            f"Indexed {len(index_texts)} passages across {doc.page_count} page(s).",
+            f"Indexed {indexed_count} passages across {doc.page_count} page(s).",
         )
 
         db.add(
             Notification(
                 user_id=doc.user_id,
                 title="Document Indexed",
-                message=f"'{doc.title}' is ready ({doc.page_count} pages, {len(index_texts)} searchable passages).",
+                message=f"'{doc.title}' is ready ({doc.page_count} pages, {indexed_count} searchable passages).",
                 category="success",
                 link=f"/documents/{doc.id}",
             )

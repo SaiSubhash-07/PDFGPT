@@ -345,9 +345,16 @@ def stream_orchestrated_chat(
     }
 
     extra_queries = _expand_query_with_llm(query) if needs_multi_query else []
+    from app.core.config import get_settings
+
+    retrieval_detail = (
+        "Running hybrid FAISS + ChromaDB + BM25 search..."
+        if get_settings().CHROMA_ENABLED
+        else "Running hybrid FAISS + BM25 search..."
+    )
     yield {
         "event": "status",
-        "data": {"stage": "retrieval", "agent": "RetrievalAgent", "detail": "Running hybrid FAISS + ChromaDB + BM25 search..."},
+        "data": {"stage": "retrieval", "agent": "RetrievalAgent", "detail": retrieval_detail},
     }
 
     evidence = hybrid_retrieve(

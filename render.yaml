@@ -1,52 +1,53 @@
 # Render Blueprint for PDFGPT FastAPI + Hybrid RAG Backend
-# NOTE: Render Free web services do NOT support persistent disks.
-# Persistent SQLite, uploaded documents, FAISS/ChromaDB indexes, and Hugging Face cache on /var/data
-# require a paid Render instance with a mounted disk (Standard 2 GB RAM recommended due to ~720-770 MB RSS).
+# Configured by default for Render Free (512 MB RAM, 0.1 CPU) using requirements-lite.txt + ONNX INT8 embeddings (<400 MB RSS).
+# NOTE: Render Free does NOT support persistent disks. Data lives in ephemeral ./data on Free tier.
+# To attach persistent /var/data storage, upgrade plan to `starter` or `standard`, switch buildCommand to requirements.txt
+# if you want full ChromaDB+PyTorch, set DATA_DIR=/var/data, HF_HOME=/var/data/hf_cache, and uncomment the `disk` block below.
 
 services:
   - type: web
     name: pdfgpt-backend
     runtime: python
     rootDir: backend
-    plan: standard
+    plan: free
     healthCheckPath: /api/health
-    buildCommand: pip install --upgrade pip && pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+    buildCommand: pip install --upgrade pip && pip install -r requirements-lite.txt
     startCommand: gunicorn -c gunicorn_conf.py app.main:app
-    disk:
-      name: pdfgpt-data
-      mountPath: /var/data
-      sizeGB: 5
+    # disk:
+    #   name: pdfgpt-data
+    #   mountPath: /var/data
+    #   sizeGB: 5
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.10
       - key: APP_ENV
         value: production
+      - key: MEMORY_PROFILE
+        value: lite
+      - key: LOW_MEMORY_MODE
+        value: "true"
+      - key: EMBEDDING_BACKEND
+        value: onnx
+      - key: ONNX_EMBEDDING_REPO
+        value: Xenova/bge-small-en-v1.5
+      - key: ONNX_EMBEDDING_FILE
+        value: onnx/model_quantized.onnx
+      - key: CHROMA_ENABLED
+        value: "false"
+      - key: RERANKER_ENABLED
+        value: "false"
+      - key: EMBEDDING_BATCH_SIZE
+        value: "4"
+      - key: EMBEDDING_CPU_THREADS
+        value: "1"
+      - key: EMBEDDING_WARMUP_ON_STARTUP
+        value: "false"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
       - key: WEB_CONCURRENCY
         value: "1"
-      - key: DATA_DIR
-        value: /var/data
-      - key: HF_HOME
-        value: /var/data/hf_cache
-      - key: CORS_ORIGINS
-        sync: false
-      - key: APP_PUBLIC_ORIGIN
-        sync: false
-      - key: JWT_SECRET_KEY
-        generateValue: true
-      - key: GROQ_API_KEY
-        sync: false
-      - key: GROQ_PRIMARY_MODEL
-        value: openai/gpt-oss-120b
-      - key: GROQ_FAST_MODEL
-        value: openai/gpt-oss-20b
-      - key: EMBEDDING_MODEL
-        value: BAAI/bge-small-en-v1.5
-      - key: EMBEDDING_BATCH_SIZE
-        value: "8"
-      - key: EMBEDDING_CPU_THREADS
-        value: "2"
-      - key: EMBEDDING_WARMUP_ON_STARTUP
-        value: "true"
       - key: INGESTION_CONCURRENCY
         value: "1"
       - key: INGESTION_STALE_SECONDS
@@ -56,11 +57,23 @@ services:
       - key: INGESTION_MAX_RETRIES
         value: "2"
       - key: MAX_PDF_PAGES
-        value: "250"
+        value: "150"
       - key: PDF_TABLE_EXTRACTION_MAX_PAGES
-        value: "40"
-      - key: RERANKER_ENABLED
+        value: "15"
+      - key: OCR_ENABLED
         value: "false"
+      - key: CORS_ORIGINS
+        value: https://pdfgpt-ai-eight.vercel.app
+      - key: APP_PUBLIC_ORIGIN
+        value: https://pdfgpt-ai-eight.vercel.app
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_PRIMARY_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FAST_MODEL
+        value: openai/gpt-oss-20b
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT
