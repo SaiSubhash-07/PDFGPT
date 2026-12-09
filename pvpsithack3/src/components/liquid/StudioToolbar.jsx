@@ -94,7 +94,7 @@ export function StudioToolbar({ onOpenMobileMenu, onOpenPalette, onQuickUpload }
       const formData = new FormData();
       formData.append('files', file);
       formData.append('subject', pasteSubject.trim() || 'Workshop Notes');
-      await apiRequest('/documents/upload', { method: 'POST', body: formData });
+      await apiRequest('/documents/upload', { method: 'POST', body: formData, timeoutMs: 120000 });
       setPasteBody('');
       setPasteOpen(false);
       navigate('/documents');

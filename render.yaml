@@ -41,6 +41,24 @@ services:
         value: openai/gpt-oss-20b
       - key: EMBEDDING_MODEL
         value: BAAI/bge-small-en-v1.5
+      - key: EMBEDDING_BATCH_SIZE
+        value: "8"
+      - key: EMBEDDING_CPU_THREADS
+        value: "2"
+      - key: EMBEDDING_WARMUP_ON_STARTUP
+        value: "true"
+      - key: INGESTION_CONCURRENCY
+        value: "1"
+      - key: INGESTION_STALE_SECONDS
+        value: "180"
+      - key: INGESTION_TIMEOUT_SECONDS
+        value: "300"
+      - key: INGESTION_MAX_RETRIES
+        value: "2"
+      - key: MAX_PDF_PAGES
+        value: "250"
+      - key: PDF_TABLE_EXTRACTION_MAX_PAGES
+        value: "40"
       - key: RERANKER_ENABLED
         value: "false"
       - key: SMTP_HOST

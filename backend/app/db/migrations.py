@@ -31,6 +31,13 @@ MIGRATIONS = [
             "CREATE INDEX IF NOT EXISTS ix_reset_tokens_user_exp ON password_reset_tokens (user_id, expires_at);",
         ],
     ),
+    (
+        4,
+        "durable_ingestion_queue",
+        [
+            "CREATE INDEX IF NOT EXISTS ix_jobs_status_retry ON ingestion_jobs (status, next_retry_at);",
+        ],
+    ),
 ]
 
 
@@ -40,10 +47,28 @@ def _ensure_user_token_version_column(conn) -> None:
         conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;"))
 
 
+def _ensure_ingestion_job_columns(conn) -> None:
+    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(ingestion_jobs)")).fetchall()}
+    additions = {
+        "max_retries": "INTEGER NOT NULL DEFAULT 2",
+        "worker_id": "TEXT",
+        "heartbeat_at": "DATETIME",
+        "next_retry_at": "DATETIME",
+        "chunk_size_cfg": "INTEGER",
+        "chunk_overlap_cfg": "INTEGER",
+        "kg_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "kg_error": "TEXT",
+    }
+    for col_name, col_def in additions.items():
+        if col_name not in cols:
+            conn.execute(text(f"ALTER TABLE ingestion_jobs ADD COLUMN {col_name} {col_def};"))
+
+
 def run_migrations(target_engine: Engine = engine) -> None:
     Base.metadata.create_all(bind=target_engine)
     with target_engine.begin() as conn:
         _ensure_user_token_version_column(conn)
+        _ensure_ingestion_job_columns(conn)
         conn.execute(
             text(
                 """

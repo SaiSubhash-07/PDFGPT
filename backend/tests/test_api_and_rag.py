@@ -15,6 +15,23 @@ def _register_and_headers(client, email: str, name: str, password: str = "Strong
     return {"Authorization": f"Bearer {token}"}, resp.json()["user"]
 
 
+def _wait_for_docs_ready(client, headers: dict, expected_ids=None, timeout_s: float = 45.0):
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        res = client.get("/api/documents", headers=headers)
+        assert res.status_code == 200
+        items = res.json()["items"]
+        target = [d for d in items if (not expected_ids or d["id"] in expected_ids)]
+        if target and (not expected_ids or len(target) == len(expected_ids)):
+            if all(d["status"] == "ready" for d in target):
+                return target
+            failed = [d for d in target if d["status"] == "failed"]
+            if failed:
+                raise AssertionError(f"Ingestion failed unexpectedly: {failed}")
+        time.sleep(0.15)
+    raise AssertionError("Timed out waiting for durable ingestion worker to finish.")
+
+
 def test_health_and_auth_lifecycle(client):
     h = client.get("/api/health")
     assert h.status_code == 200
@@ -73,6 +90,7 @@ def test_document_ingestion_rag_evaluation_and_user_isolation(client):
     assert up.status_code == 200, up.text
     uploaded = up.json()["uploaded"]
     assert len(uploaded) == 3
+    assert all(item["job"] and item["job"]["id"] for item in uploaded)
 
     # Duplicate upload detection
     dup_up = client.post(
@@ -84,11 +102,10 @@ def test_document_ingestion_rag_evaluation_and_user_isolation(client):
     assert len(dup_up.json()["duplicates"]) == 1
     assert len(dup_up.json()["uploaded"]) == 0
 
-    # Wait briefly for BackgroundTasks ingestion to finish (TestClient runs background tasks synchronously before returning, so verify ready)
-    docs_res = client.get("/api/documents", headers=headers_a)
-    assert docs_res.status_code == 200
-    docs = docs_res.json()["items"]
+    # Wait for durable SQLite ingestion worker to finish indexing all 3 docs
+    docs = _wait_for_docs_ready(client, headers_a, [u["id"] for u in uploaded])
     assert all(d["status"] == "ready" for d in docs)
+    assert all(d["chunk_count"] > 0 for d in docs)
     doc_ids = [d["id"] for d in docs]
 
     # Multi-user isolation: User B cannot view, search, or delete User A's docs
@@ -145,6 +162,7 @@ def test_document_ingestion_rag_evaluation_and_user_isolation(client):
     )
     assert pdf_up.status_code == 200
     pdf_id = pdf_up.json()["uploaded"][0]["id"]
+    _wait_for_docs_ready(client, headers_a, [pdf_id])
     pdf_meta = client.get(f"/api/documents/{pdf_id}", headers=headers_a).json()
     assert pdf_meta["page_count"] == 2
     assert pdf_meta["status"] == "ready"
@@ -196,12 +214,14 @@ def test_document_ingestion_rag_evaluation_and_user_isolation(client):
 def test_quiz_flashcards_notebooks_and_analytics(client):
     headers, _ = _register_and_headers(client, "learner@example.com", "Learner")
     md_bytes = (SAMPLE_DIR / "02_Algorithms_and_Trees_Notes.md").read_bytes()
-    client.post(
+    up_l = client.post(
         "/api/documents/upload",
         headers=headers,
         data={"subject": "Algorithms"},
         files=[("files", ("02_Algorithms_and_Trees_Notes.md", md_bytes, "text/markdown"))],
     )
+    assert up_l.status_code == 200
+    _wait_for_docs_ready(client, headers, [up_l.json()["uploaded"][0]["id"]])
 
     # Generate Quiz & Submit Answers
     qz = client.post(
@@ -390,11 +410,13 @@ def test_forgot_reset_password_token_invalidation_fresh_cards_and_sqlite_concurr
 
     # Verify repeated flashcard generation avoids duplicating identical questions
     doc_bytes = (SAMPLE_DIR / "01_RAG_Architecture_Workshop.md").read_bytes()
-    client.post(
+    up_f = client.post(
         "/api/documents/upload",
         headers=new_headers,
         files=[("files", ("rag_fresh.md", doc_bytes, "text/markdown"))],
     )
+    assert up_f.status_code == 200
+    _wait_for_docs_ready(client, new_headers, [up_f.json()["uploaded"][0]["id"]])
     f1 = client.post("/api/flashcards/generate", headers=new_headers, json={"count": 3, "deck_name": "FreshDeck"})
     f2 = client.post("/api/flashcards/generate", headers=new_headers, json={"count": 3, "deck_name": "FreshDeck"})
     assert f1.status_code == 200 and f2.status_code == 200
@@ -456,9 +478,126 @@ def test_deployment_config_persistence_and_online_backup(tmp_path, monkeypatch):
     conn = sqlite3.connect(backup_file)
     try:
         rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
-        assert len(rows) >= 3
+        assert len(rows) >= 4
     finally:
         conn.close()
+
+
+def test_upload_validation_failed_recovery_crash_recovery_and_embedding_batches(client):
+    from datetime import datetime, timedelta, timezone
+    import fitz
+    import numpy as np
+    from app.db.database import SessionLocal
+    from app.db.models import Document, IngestionJob
+    from app.rag.embeddings import get_embedding_service
+    from app.services.ingestion_service import notify_ingestion_worker, reconcile_ingestion_jobs
+
+    headers, _ = _register_and_headers(client, "durable_worker@example.com", "Worker Tester")
+
+    # 1. Empty file, corrupt PDF signature, and encrypted PDF rejected clearly
+    empty_res = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[("files", ("empty.pdf", b"", "application/pdf"))],
+    )
+    assert empty_res.status_code == 400
+
+    corrupt_res = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[("files", ("broken.pdf", b"%PDF-1.7\nnot-a-valid-xref", "application/pdf"))],
+    )
+    assert corrupt_res.status_code == 400
+
+    enc_doc = fitz.open()
+    enc_page = enc_doc.new_page()
+    enc_page.insert_text((72, 72), "Top secret encrypted text")
+    enc_bytes = enc_doc.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="secret123", owner_pw="owner123")
+    enc_doc.close()
+    enc_res = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[("files", ("locked.pdf", enc_bytes, "application/pdf"))],
+    )
+    assert enc_res.status_code == 422
+    assert "encrypted" in enc_res.json()["detail"].lower()
+
+    # 2. Failed duplicate recovery: failed doc with same SHA-256 re-queues & indexes cleanly
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.insert_text((72, 72), "Durable Recovery PDF: Heartbeat monitoring prevents stuck indexing jobs cleanly.")
+    valid_pdf = doc.tobytes()
+    doc.close()
+
+    up1 = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[("files", ("durable_recovery.pdf", valid_pdf, "application/pdf"))],
+    )
+    assert up1.status_code == 200
+    doc_id = up1.json()["uploaded"][0]["id"]
+    _wait_for_docs_ready(client, headers, [doc_id])
+
+    # Simulate previous failure state on the indexed document + abandoned active job recovery on server restart
+    with SessionLocal() as db:
+        d_row = db.query(Document).filter(Document.id == doc_id).first()
+        d_row.status = "failed"
+        d_row.error_message = "Simulated prior transient outage"
+        db.commit()
+
+    up_retry = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[("files", ("durable_recovery.pdf", valid_pdf, "application/pdf"))],
+    )
+    assert up_retry.status_code == 200
+    assert len(up_retry.json()["uploaded"]) == 1
+    assert up_retry.json()["uploaded"][0]["id"] == doc_id
+    ready_docs = _wait_for_docs_ready(client, headers, [doc_id])
+    assert ready_docs[0]["job"]["retries"] >= 1
+
+    # Simulate worker crash mid-processing (orphaned status="processing" + stale heartbeat)
+    with SessionLocal() as db:
+        d_row = db.query(Document).filter(Document.id == doc_id).first()
+        j_row = (
+            db.query(IngestionJob)
+            .filter(IngestionJob.document_id == doc_id)
+            .order_by(IngestionJob.created_at.desc())
+            .first()
+        )
+        d_row.status = "processing"
+        j_row.status = "processing"
+        j_row.retries = 0
+        j_row.heartbeat_at = datetime.now(timezone.utc) - timedelta(minutes=15)
+        db.commit()
+
+    rec = reconcile_ingestion_jobs(startup=True)
+    assert rec["requeued"] >= 1
+    notify_ingestion_worker()
+    recovered_docs = _wait_for_docs_ready(client, headers, [doc_id])
+    assert recovered_docs[0]["status"] == "ready"
+
+    search_after = client.post(
+        "/api/documents/search",
+        headers=headers,
+        json={"query": "Heartbeat monitoring prevents stuck indexing", "document_ids": [doc_id]},
+    )
+    assert search_after.status_code == 200
+    assert len(search_after.json()["results"]) >= 1
+
+    # 3. Embedding progressive batches, shape/finiteness validation, and readiness reporting
+    embedder = get_embedding_service()
+    seen_progress = []
+    vecs = embedder.embed_passages(
+        ["Batch one", "Batch two", "Batch three", "Batch four", "Batch five"],
+        batch_size=2,
+        progress_cb=lambda done, total: seen_progress.append((done, total)),
+    )
+    assert vecs.shape == (5, 384)
+    assert np.isfinite(vecs).all()
+    assert seen_progress == [(2, 5), (4, 5), (5, 5)]
+    assert embedder.get_status()["state"] == "ready"
+
 
 
 

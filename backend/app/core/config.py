@@ -54,10 +54,23 @@ class Settings(BaseSettings):
 
     # Embeddings & RAG
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+    EMBEDDING_BATCH_SIZE: int = 8
+    EMBEDDING_CPU_THREADS: int = 2
+    EMBEDDING_WARMUP_ON_STARTUP: bool = True
     RERANKER_ENABLED: bool = False
     RERANKER_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     DEFAULT_CHUNK_SIZE: int = 750
     DEFAULT_CHUNK_OVERLAP: int = 120
+
+    # Durable Ingestion & Parsing Limits
+    INGESTION_CONCURRENCY: int = 1
+    INGESTION_STALE_SECONDS: int = 180
+    INGESTION_TIMEOUT_SECONDS: int = 300
+    INGESTION_MAX_RETRIES: int = 2
+    MAX_PDF_PAGES: int = 250
+    PDF_TABLE_EXTRACTION_MAX_PAGES: int = 40
+    OCR_ENABLED: bool = True
+    OCR_MAX_PAGES: int = 10
 
     @property
     def cors_origin_list(self) -> List[str]:

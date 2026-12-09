@@ -388,4 +388,48 @@ describe('PDFGPT — Warm Editorial Research Studio Frontend', () => {
     await waitFor(() => expect(screen.getByText(/openai\/gpt-oss-120b/i)).toBeInTheDocument());
     localStorage.removeItem('workshopnotes_token');
   });
+
+  it('apiRequest rejects unexpected HTML, preserves multipart FormData boundary, and surfaces 413/422/503 errors', async () => {
+    const { apiRequest } = await import('../api/client');
+
+    // Unexpected HTML 200 (e.g., Vercel SPA fallback instead of backend JSON) rejected clearly
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      text: () => Promise.resolve('<!doctype html><html></html>'),
+    });
+    await expect(apiRequest('/documents')).rejects.toThrow(/Unexpected HTML response/i);
+
+    // 422 array detail parsed cleanly
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: () => Promise.resolve({ detail: [{ msg: 'Encrypted PDF detected' }] }),
+    });
+    await expect(apiRequest('/documents/upload', { method: 'POST' })).rejects.toThrow(/Encrypted PDF detected/i);
+
+    // 503 gateway outage mapped cleanly
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'content-type': 'text/html' }),
+      text: () => Promise.resolve('<h1>Service Unavailable</h1>'),
+    });
+    await expect(apiRequest('/health')).rejects.toThrow(/503/);
+
+    // FormData upload omits JSON Content-Type so browser keeps multipart boundary
+    const fd = new FormData();
+    fd.append('subject', 'RAG');
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: () => Promise.resolve({ uploaded: [], duplicates: [] }),
+    });
+    await apiRequest('/documents/upload', { method: 'POST', body: fd });
+    const [, initArg] = global.fetch.mock.calls[0];
+    expect(initArg.headers.has('Content-Type')).toBe(false);
+  });
 });

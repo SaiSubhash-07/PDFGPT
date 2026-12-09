@@ -8,7 +8,9 @@ from app.core.security import get_current_user
 from app.db.database import get_db
 from app.db.migrations import create_sqlite_backup
 from app.db.models import User
+from app.rag.embeddings import get_embedding_service
 from app.services.groq_client import get_groq_service
+from app.services.ingestion_service import get_ingestion_worker_status
 
 router = APIRouter(prefix="/api", tags=["Health & Reliability"])
 
@@ -32,6 +34,8 @@ def health_check(db: Session = Depends(get_db)):
         "groq_primary_model": settings.GROQ_PRIMARY_MODEL,
         "groq_fast_model": settings.GROQ_FAST_MODEL,
         "embedding_model": settings.EMBEDDING_MODEL,
+        "embedding_status": get_embedding_service().get_status(),
+        "ingestion_worker": get_ingestion_worker_status(),
         "vector_engines": ["faiss", "chromadb"],
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }

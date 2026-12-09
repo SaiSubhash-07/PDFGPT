@@ -3,13 +3,80 @@ import hashlib
 import logging
 from pathlib import Path
 import re
+import shutil
 from typing import Any, Dict, List
 
 import pandas as pd
 
+from app.core.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".txt", ".md", ".csv", ".png", ".jpg", ".jpeg", ".webp"}
+
+
+def is_tesseract_available() -> bool:
+    return bool(shutil.which("tesseract"))
+
+
+def compute_sha256(file_bytes: bytes) -> str:
+    return hashlib.sha256(file_bytes).hexdigest()
+
+
+def compute_sha256_file(file_path: Path, chunk_size: int = 65536) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while True:
+            buf = fh.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def validate_file_signature(file_path: Path, ext: str) -> None:
+    """Validates basic file signatures and catches corrupt or password-protected PDFs before queueing."""
+    with file_path.open("rb") as fh:
+        head = fh.read(1024)
+
+    if not head:
+        raise ValueError("Uploaded file is empty.")
+
+    if ext == ".pdf":
+        if b"%PDF-" not in head:
+            raise ValueError("Invalid PDF signature: file does not start with a valid %PDF header.")
+        import fitz
+
+        try:
+            doc = fitz.open(str(file_path))
+        except Exception as exc:
+            raise ValueError(f"Corrupt or unreadable PDF file: {exc}") from exc
+        try:
+            if doc.needs_pass:
+                raise ValueError(
+                    "Encrypted PDF detected: remove password protection before uploading."
+                )
+            settings = get_settings()
+            if len(doc) > settings.MAX_PDF_PAGES:
+                raise ValueError(
+                    f"PDF has {len(doc)} pages, exceeding the configured limit of {settings.MAX_PDF_PAGES} pages."
+                )
+            if len(doc) == 0:
+                raise ValueError("Uploaded PDF contains 0 pages.")
+        finally:
+            doc.close()
+    elif ext in {".docx", ".pptx"}:
+        if not head.startswith(b"PK\x03\x04"):
+            raise ValueError(f"Invalid {ext.upper()} archive signature.")
+    elif ext == ".png":
+        if not head.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Invalid PNG image signature.")
+    elif ext in {".jpg", ".jpeg"}:
+        if not head.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Invalid JPEG image signature.")
+    elif ext == ".webp":
+        if not (head.startswith(b"RIFF") and head[8:12] == b"WEBP"):
+            raise ValueError("Invalid WEBP image signature.")
 
 
 @dataclass
@@ -33,15 +100,11 @@ class ParsedDocument:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
-def compute_sha256(file_bytes: bytes) -> str:
-    return hashlib.sha256(file_bytes).hexdigest()
-
-
 def _table_to_markdown(rows: List[List[Any]]) -> str:
     if not rows:
         return ""
     cleaned_rows = []
-    max_cols = max(len(r) for r in rows if r)
+    max_cols = max((len(r) for r in rows if r), default=0)
     if max_cols == 0:
         return ""
     for row in rows:
@@ -55,20 +118,24 @@ def _table_to_markdown(rows: List[List[Any]]) -> str:
     return "\n".join([header, separator, *body])
 
 
-def parse_document(file_path: Path, original_filename: str, mime_type: str) -> ParsedDocument:
+def parse_document(
+    file_path: Path,
+    original_filename: str,
+    mime_type: str,
+    fast_view: bool = False,
+) -> ParsedDocument:
     ext = Path(original_filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise ValueError(f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(SUPPORTED_EXTENSIONS))}")
 
-    raw_bytes = file_path.read_bytes()
-    sha256 = compute_sha256(raw_bytes)
-    size_bytes = len(raw_bytes)
+    sha256 = compute_sha256_file(file_path)
+    size_bytes = file_path.stat().st_size
     title = Path(original_filename).stem.replace("_", " ").replace("-", " ").strip() or original_filename
     pages: List[ExtractedPage] = []
     metadata: Dict[str, Any] = {"original_filename": original_filename}
 
     if ext == ".pdf":
-        pages, pdf_meta = _parse_pdf(file_path)
+        pages, pdf_meta = _parse_pdf(file_path, fast_view=fast_view)
         metadata.update(pdf_meta)
         if pdf_meta.get("title"):
             title = str(pdf_meta["title"]).strip() or title
@@ -79,7 +146,7 @@ def parse_document(file_path: Path, original_filename: str, mime_type: str) -> P
         pages, pptx_meta = _parse_pptx(file_path)
         metadata.update(pptx_meta)
     elif ext in {".txt", ".md"}:
-        text = raw_bytes.decode("utf-8", errors="replace")
+        text = file_path.read_text(encoding="utf-8", errors="replace")
         pages = _split_text_into_logical_pages(text)
     elif ext == ".csv":
         pages, csv_meta = _parse_csv(file_path)
@@ -93,6 +160,10 @@ def parse_document(file_path: Path, original_filename: str, mime_type: str) -> P
 
     total_words = sum(len((p.text + " " + " ".join(p.tables)).split()) for p in pages)
     if total_words == 0:
+        if metadata.get("scanned_without_tesseract"):
+            raise ValueError(
+                "This PDF contains scanned images with no selectable text, and Tesseract OCR is not available on the server. Upload a text-based PDF or run OCR before uploading."
+            )
         raise ValueError("No readable text could be extracted from this file.")
 
     return ParsedDocument(
@@ -108,37 +179,95 @@ def parse_document(file_path: Path, original_filename: str, mime_type: str) -> P
     )
 
 
-def _parse_pdf(file_path: Path):
-    import fitz
-    import pdfplumber
+def _looks_tabular(text: str) -> bool:
+    if not text:
+        return False
+    tabular_lines = 0
+    for line in text.splitlines():
+        if "|" in line or re.search(r"\S\s{2,}\S", line):
+            tabular_lines += 1
+            if tabular_lines >= 2:
+                return True
+    return False
 
+
+def _parse_pdf(file_path: Path, fast_view: bool = False):
+    import fitz
+
+    settings = get_settings()
     pages: List[ExtractedPage] = []
     meta: Dict[str, Any] = {}
 
-    doc = fitz.open(str(file_path))
     try:
+        doc = fitz.open(str(file_path))
+    except Exception as exc:
+        raise ValueError(f"Corrupt or unreadable PDF file: {exc}") from exc
+
+    try:
+        if doc.needs_pass:
+            raise ValueError("Encrypted PDF detected: remove password protection before uploading.")
+        if len(doc) > settings.MAX_PDF_PAGES:
+            raise ValueError(
+                f"PDF has {len(doc)} pages, exceeding the configured limit of {settings.MAX_PDF_PAGES} pages."
+            )
+
         raw_meta = doc.metadata or {}
         if raw_meta.get("title"):
             meta["title"] = raw_meta["title"]
         if raw_meta.get("author"):
             meta["author"] = raw_meta["author"]
 
-        tables_by_page: Dict[int, List[str]] = {}
-        try:
-            with pdfplumber.open(str(file_path)) as plumber:
-                for idx, p_page in enumerate(plumber.pages, start=1):
-                    extracted = p_page.extract_tables() or []
-                    md_tables = [_table_to_markdown(t) for t in extracted if t and len(t) >= 2]
-                    tables_by_page[idx] = [t for t in md_tables if t]
-        except Exception as exc:
-            logger.warning("pdfplumber table extraction warning: %s", exc)
+        page_texts: List[str] = []
+        candidate_table_pages: List[int] = []
+        low_text_indices: List[int] = []
 
         for idx, page in enumerate(doc, start=1):
-            text = page.get_text("text") or ""
-            text = re.sub(r"\n{3,}", "\n\n", text).strip()
-            # Optional OCR fallback if page appears scanned (very little text)
+            try:
+                text = page.get_text("text") or ""
+                text = re.sub(r"\n{3,}", "\n\n", text).strip()
+            except Exception as exc:
+                logger.warning("PyMuPDF page %s extraction warning: %s", idx, exc)
+                text = ""
+            page_texts.append(text)
             if len(text) < 25:
-                ocr_text = _try_ocr_pdf_page(page)
+                low_text_indices.append(idx)
+            elif not fast_view and len(candidate_table_pages) < settings.PDF_TABLE_EXTRACTION_MAX_PAGES and _looks_tabular(text):
+                candidate_table_pages.append(idx)
+
+        tables_by_page: Dict[int, List[str]] = {}
+        if candidate_table_pages and not fast_view:
+            import pdfplumber
+
+            try:
+                with pdfplumber.open(str(file_path)) as plumber:
+                    for page_num in candidate_table_pages:
+                        if 1 <= page_num <= len(plumber.pages):
+                            p_page = plumber.pages[page_num - 1]
+                            try:
+                                extracted = p_page.extract_tables() or []
+                                md_tables = [_table_to_markdown(t) for t in extracted if t and len(t) >= 2]
+                                clean_tables = [t for t in md_tables if t]
+                                if clean_tables:
+                                    tables_by_page[page_num] = clean_tables
+                            except Exception as p_exc:
+                                logger.warning("pdfplumber page %s table skip: %s", page_num, p_exc)
+                            finally:
+                                try:
+                                    p_page.flush_cache()
+                                except Exception:
+                                    pass
+            except Exception as exc:
+                logger.warning("pdfplumber table extraction warning: %s", exc)
+
+        tesseract_ready = is_tesseract_available() if (settings.OCR_ENABLED and low_text_indices and not fast_view) else False
+        if low_text_indices and not tesseract_ready and not fast_view:
+            meta["scanned_without_tesseract"] = True
+
+        ocr_attempted = 0
+        for idx, text in enumerate(page_texts, start=1):
+            if len(text) < 25 and tesseract_ready and ocr_attempted < settings.OCR_MAX_PAGES:
+                ocr_attempted += 1
+                ocr_text = _try_ocr_pdf_page(doc[idx - 1])
                 if ocr_text:
                     text = ocr_text
                     meta["ocr_used"] = True

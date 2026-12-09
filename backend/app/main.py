@@ -12,6 +12,8 @@ from app.core.config import get_settings
 from app.core.logging_config import configure_logging
 from app.core.rate_limit import limiter
 from app.db.migrations import run_migrations
+from app.rag.embeddings import get_embedding_service
+from app.services.ingestion_service import start_ingestion_worker, stop_ingestion_worker
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -22,6 +24,9 @@ settings = get_settings()
 async def lifespan(app: FastAPI):
     settings.ensure_directories()
     run_migrations()
+    start_ingestion_worker()
+    if settings.EMBEDDING_WARMUP_ON_STARTUP:
+        get_embedding_service().warmup_async()
     if settings.APP_ENV.lower() == "production":
         if not settings.has_explicit_jwt_secret:
             logger.warning("JWT_SECRET_KEY is not explicitly set; sessions will invalidate on restart.")
@@ -30,7 +35,10 @@ async def lifespan(app: FastAPI):
         if not settings.SMTP_HOST.strip():
             logger.warning("SMTP_HOST is empty; password-reset emails will not be delivered externally.")
     logger.info("WorkshopNotes AI backend initialized (env=%s)", settings.APP_ENV)
-    yield
+    try:
+        yield
+    finally:
+        stop_ingestion_worker(timeout=15.0)
 
 
 app = FastAPI(

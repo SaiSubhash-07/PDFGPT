@@ -16,11 +16,15 @@ export function AuthProvider({ children }) {
       return;
     }
     try {
-      const data = await apiRequest('/auth/me');
+      const data = await apiRequest('/auth/me', { timeoutMs: 25000 });
       setUser(data.user);
-    } catch {
-      setAuthToken('');
-      setUser(null);
+    } catch (err) {
+      if (err?.status === 401) {
+        setAuthToken('');
+        setUser(null);
+      } else {
+        setUser((prev) => prev);
+      }
     } finally {
       setLoading(false);
     }

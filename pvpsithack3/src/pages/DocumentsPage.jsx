@@ -87,6 +87,7 @@ export function DocumentsPage() {
       const res = await apiRequest('/documents/upload', {
         method: 'POST',
         body: formData,
+        timeoutMs: 120000,
       });
 
       const dupCount = res.duplicates?.length || 0;
@@ -108,14 +109,23 @@ export function DocumentsPage() {
   };
 
   const handleRetry = async (id) => {
-    await apiRequest(`/documents/${id}/retry`, { method: 'POST' });
-    loadDocuments();
+    try {
+      setBanner(null);
+      await apiRequest(`/documents/${id}/retry`, { method: 'POST' });
+      await loadDocuments();
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message || 'Retry failed.' });
+    }
   };
 
   const handleDelete = async (id, title) => {
     if (!window.confirm(`Delete '${title}' and remove its embeddings from FAISS & ChromaDB?`)) return;
-    await apiRequest(`/documents/${id}`, { method: 'DELETE' });
-    loadDocuments();
+    try {
+      await apiRequest(`/documents/${id}`, { method: 'DELETE' });
+      await loadDocuments();
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message || 'Delete failed.' });
+    }
   };
 
   const subjects = [...new Set(documents.map((d) => d.subject).filter(Boolean))];
@@ -169,7 +179,10 @@ export function DocumentsPage() {
               type="file"
               multiple
               accept=".pdf,.docx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp"
-              onChange={(e) => handleFilesUpload(e.target.files)}
+              onChange={(e) => {
+                handleFilesUpload(e.target.files);
+                e.target.value = '';
+              }}
               className="hidden"
             />
             <LiquidWaveButton
