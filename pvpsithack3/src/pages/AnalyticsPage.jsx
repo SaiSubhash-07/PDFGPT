@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, Award, BarChart3, CheckCircle2, Flame, Search } from 'lucide-react';
+import { AlertTriangle, Award, BarChart3, CheckCircle2, Flame, Layers, Search } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { EmptyState, SkeletonCard } from '../components/common/SkeletonLoader';
 import { DepthSurface, ProgressRing } from '../components/spatial/SpatialPrimitives';
@@ -29,12 +29,26 @@ export function AnalyticsPage() {
   const [evalResult, setEvalResult] = useState(null);
   const [evaluating, setEvaluating] = useState(false);
 
-  useEffect(() => {
-    apiRequest('/analytics/overview')
+  const refreshOverview = useCallback(() => {
+    return apiRequest('/analytics/overview')
       .then(setData)
       .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    void refreshOverview();
+    const onReviewed = () => void refreshOverview();
+    const onVisibility = () => {
+      if (!document.hidden) void refreshOverview();
+    };
+    window.addEventListener('pdfgpt:flashcard-reviewed', onReviewed);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pdfgpt:flashcard-reviewed', onReviewed);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshOverview]);
 
   const runRagEval = async (e) => {
     e.preventDefault();
@@ -90,13 +104,18 @@ export function AnalyticsPage() {
         </DepthSurface>
 
         <DepthSurface level={2} className="p-4">
-          <div className="text-xs text-[var(--ink-secondary)]">Flashcard Retention</div>
+          <div className="text-xs text-[var(--ink-secondary)]">Flashcard Review</div>
           <div className="text-2xl font-display font-bold tabular-nums text-[var(--ink)] mt-1">
-            {data?.flashcard_retention_pct !== null && data?.flashcard_retention_pct !== undefined
-              ? `${data.flashcard_retention_pct}%`
-              : '—'}
+            {counts.flashcards ? `${data?.review_completion_pct ?? 0}%` : '—'}
           </div>
-          <div className="text-[11px] text-[var(--ink-secondary)] tabular-nums mt-1">{counts.flashcard_reviews || 0} reviews logged</div>
+          <div className="text-[11px] text-[var(--ink-secondary)] tabular-nums mt-1">
+            {counts.unique_flashcards_reviewed || 0}/{counts.flashcards || 0} unique • {counts.flashcard_reviews || 0} total • {counts.due_flashcards || 0} due
+          </div>
+          <div className="text-[11px] text-[var(--ink-secondary)] tabular-nums mt-0.5">
+            {data?.flashcard_retention_pct !== null && data?.flashcard_retention_pct !== undefined
+              ? `Assessed retention: ${data.flashcard_retention_pct}%`
+              : 'Assessed retention: Not assessed'}
+          </div>
         </DepthSurface>
 
         <DepthSurface level={2} className="p-4">
@@ -213,6 +232,38 @@ export function AnalyticsPage() {
           </div>
         </DepthSurface>
       </div>
+
+      {/* Flashcard Deck Completion (synced from real session & SM-2 records) */}
+      <DepthSurface level={2} className="p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display font-semibold text-sm text-[var(--ink)] flex items-center gap-2">
+            <Layers className="w-4 h-4 text-[#D95732]" /> Flashcard Deck Completion
+          </h2>
+          <span className="text-xs text-[var(--ink-secondary)] tabular-nums">
+            {counts.unique_flashcards_reviewed || 0} / {counts.flashcards || 0} unique cards reviewed
+          </span>
+        </div>
+        {data?.deck_completion?.length ? (
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {data.deck_completion.map((dk) => (
+              <div key={dk.deck_name} className="p-3.5 rounded-xl bg-[#FAF5EF] dark:bg-[#2A2620] border border-[var(--border-neutral)] space-y-1.5">
+                <div className="flex items-center justify-between text-xs gap-2">
+                  <span className="font-semibold text-[var(--ink)] truncate">{dk.deck_name}</span>
+                  <span className="font-mono font-bold text-[#D95732] tabular-nums shrink-0">{dk.completion_pct}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-[#E8D8CA]/75 dark:bg-[#1E1C18] overflow-hidden">
+                  <div className="h-full rounded-full bg-[#D95732]" style={{ width: `${dk.completion_pct}%` }} />
+                </div>
+                <div className="text-[11px] text-[var(--ink-secondary)] tabular-nums">
+                  {dk.reviewed_cards}/{dk.total_cards} reviewed • {dk.due_cards} due
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-[var(--ink-secondary)]">Generate or review flashcards to track deck completion.</p>
+        )}
+      </DepthSurface>
 
       {/* Live Hybrid RAG Evaluation Lab */}
       <DepthSurface level={2} className="p-5 space-y-4">

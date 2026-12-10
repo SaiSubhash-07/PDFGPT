@@ -401,11 +401,34 @@ def create_bookmark(
     doc = db.query(Document).filter(Document.id == payload.document_id, Document.user_id == current_user.id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    clean_title = payload.title.strip()
+    existing = (
+        db.query(Bookmark)
+        .filter(
+            Bookmark.user_id == current_user.id,
+            Bookmark.document_id == doc.id,
+            Bookmark.page_number == payload.page_number,
+            Bookmark.title == clean_title,
+        )
+        .first()
+    )
+    if existing:
+        if payload.excerpt.strip() and not existing.excerpt:
+            existing.excerpt = payload.excerpt[:1000]
+            db.commit()
+            db.refresh(existing)
+        return {
+            "id": existing.id,
+            "document_id": existing.document_id,
+            "page_number": existing.page_number,
+            "title": existing.title,
+            "duplicate": True,
+        }
     bm = Bookmark(
         user_id=current_user.id,
         document_id=doc.id,
         page_number=payload.page_number,
-        title=payload.title.strip(),
+        title=clean_title,
         excerpt=payload.excerpt[:1000],
         note=payload.note[:1000],
     )

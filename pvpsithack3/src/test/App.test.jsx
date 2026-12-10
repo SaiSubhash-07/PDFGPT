@@ -15,9 +15,10 @@ import { ProgressRing } from '../components/spatial/SpatialPrimitives';
 import { OverviewPage } from '../pages/OverviewPage';
 import { QuizStudioPage } from '../pages/QuizStudioPage';
 import { FlashcardsPage } from '../pages/FlashcardsPage';
-import { SettingsPage } from '../pages/PersonalPages';
+import { SettingsPage, BookmarksPage } from '../pages/PersonalPages';
 import { DocumentsPage } from '../pages/DocumentsPage';
 import { NotebooksPage } from '../pages/NotebooksPage';
+import { AnalyticsPage } from '../pages/AnalyticsPage';
 
 beforeEach(() => {
   global.fetch = vi.fn(() =>
@@ -796,6 +797,171 @@ describe('PDFGPT — Warm Editorial Research Studio Frontend', () => {
     await waitFor(() => expect(screen.getByText(/Gradient descent minimizes MSE/i)).toBeInTheDocument());
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
     expect(screen.getAllByText('Study Guide: Lecture 1 PDF').length).toBeGreaterThanOrEqual(1);
+    localStorage.removeItem('workshopnotes_token');
+  });
+
+  it('FlashcardsPage auto-tracks unique flip completions with bounded retry without SM-2 rating calls, and syncs BookmarksPage & AnalyticsPage', async () => {
+    localStorage.setItem('workshopnotes_token', 'tok-fc-sync');
+    const sessionCompleteCalls = [];
+    const sm2ReviewCalls = [];
+    let transientFailNext = true;
+
+    const cardsState = [
+      { id: 'fc-1', front: 'Card 1 Q', back: 'Card 1 A', deck_name: 'ML Deck', topic: 'T1', difficulty: 'easy', is_bookmarked: true },
+      { id: 'fc-2', front: 'Card 2 Q', back: 'Card 2 A', deck_name: 'ML Deck', topic: 'T2', difficulty: 'medium', is_bookmarked: false },
+    ];
+    let docBookmarks = [
+      { id: 'bm-doc-1', document_id: 'doc-1', document_title: 'ML PDF', page_number: 2, title: 'ML PDF — Page 2', excerpt: 'Gradient clipping' },
+    ];
+
+    global.fetch = vi.fn((url, init) => {
+      const u = String(url);
+      if (u.includes('/session-complete') && init?.method === 'POST') {
+        sessionCompleteCalls.push({ url: u, body: JSON.parse(init.body) });
+        if (transientFailNext) {
+          transientFailNext = false;
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: () => Promise.resolve({ detail: 'Temporary 503' }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ recorded: true, duplicate: false, reviewed_at: new Date().toISOString() }),
+        });
+      }
+      if (u.endsWith('/review')) {
+        sm2ReviewCalls.push(u);
+      }
+      if (u.includes('/flashcards?bookmarked_only=true')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ items: cardsState.filter((c) => c.is_bookmarked), decks: ['ML Deck'] }),
+        });
+      }
+      if (u.includes('/flashcards/') && init?.method === 'PATCH') {
+        const cardId = u.split('/flashcards/')[1].split('?')[0];
+        const patch = JSON.parse(init.body);
+        const idx = cardsState.findIndex((c) => c.id === cardId);
+        if (idx >= 0) cardsState[idx] = { ...cardsState[idx], ...patch };
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve(cardsState[idx]),
+        });
+      }
+      if (u.includes('/flashcards')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ items: cardsState, decks: ['ML Deck'] }),
+        });
+      }
+      if (u.includes('/bookmarks/')) {
+        const bmId = u.split('/bookmarks/')[1];
+        docBookmarks = docBookmarks.filter((b) => b.id !== bmId);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ deleted: true }),
+        });
+      }
+      if (u.includes('/bookmarks')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ items: docBookmarks }),
+        });
+      }
+      if (u.includes('/analytics/overview')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () =>
+            Promise.resolve({
+              counts: { flashcards: 2, unique_flashcards_reviewed: 2, flashcard_reviews: 2, due_flashcards: 2, rated_flashcard_reviews: 0, quiz_attempts: 0 },
+              review_completion_pct: 100,
+              flashcard_retention_pct: null,
+              deck_completion: [{ deck_name: 'ML Deck', total_cards: 2, reviewed_cards: 2, due_cards: 2, completion_pct: 100 }],
+              quiz_trend: [],
+              topic_performance: [],
+              activity_series: [],
+              weak_topics: [],
+              strong_topics: [],
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.resolve({ items: [] }),
+      });
+    });
+
+    const { unmount: unmountFc } = render(
+      <ThemeProvider>
+        <MemoryRouter>
+          <FlashcardsPage />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+    await waitFor(() => expect(screen.getByText('Card 1 Q')).toBeInTheDocument());
+
+    // Flip card 1 -> retries after transient 503 & succeeds once; unflip & re-flip does NOT double-submit
+    fireEvent.click(screen.getByRole('button', { name: /Flip flashcard/i }));
+    await waitFor(() => expect(sessionCompleteCalls).toHaveLength(2), { timeout: 2500 });
+    fireEvent.click(screen.getByRole('button', { name: /Flip flashcard/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Flip flashcard/i }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sessionCompleteCalls).toHaveLength(2);
+
+    // Move to final card 2 and flip -> automatically records final card without needing Next
+    fireEvent.click(screen.getByRole('button', { name: 'Next flashcard' }));
+    await waitFor(() => expect(screen.getByText('Card 2 Q')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Card 2 Q').closest('[aria-label="Flip flashcard"]'));
+    await waitFor(() => expect(sessionCompleteCalls).toHaveLength(3));
+    expect(sm2ReviewCalls).toHaveLength(0);
+    unmountFc();
+
+    // BookmarksPage displays both Document Bookmark and Bookmarked Flashcard, and removing flashcard bookmark syncs cleanly
+    const { unmount: unmountBm } = render(
+      <ThemeProvider>
+        <MemoryRouter>
+          <BookmarksPage />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+    await waitFor(() => expect(screen.getByText('ML PDF — Page 2')).toBeInTheDocument());
+    expect(screen.getByText('Card 1 Q')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove flashcard bookmark' }));
+    await waitFor(() => expect(screen.queryByText('Card 1 Q')).not.toBeInTheDocument());
+    expect(cardsState[0].is_bookmarked).toBe(false);
+    unmountBm();
+
+    // AnalyticsPage displays real 100% completion and does NOT fabricate retention accuracy
+    render(
+      <ThemeProvider>
+        <MemoryRouter>
+          <AnalyticsPage />
+        </MemoryRouter>
+      </ThemeProvider>
+    );
+    await waitFor(() => expect(screen.getAllByText('100%').length).toBeGreaterThanOrEqual(2));
+    expect(screen.getByText(/2\/2 unique/i)).toBeInTheDocument();
+    expect(screen.getByText(/Assessed retention: Not assessed/i)).toBeInTheDocument();
+    expect(screen.getByText('Flashcard Deck Completion')).toBeInTheDocument();
     localStorage.removeItem('workshopnotes_token');
   });
 });

@@ -827,4 +827,128 @@ def test_study_guide_generator_modes_large_pdf_fallback_and_stream(client, monke
     assert len(nb_notes.json()["items"]) == 8
 
 
+def test_flashcard_session_tracking_analytics_and_bookmark_sync(client):
+    headers1, _ = _register_and_headers(client, "fc_tracker_1@example.com", "Flashcard Student")
+    headers2, _ = _register_and_headers(client, "fc_tracker_2@example.com", "Isolated Student")
+
+    # Upload & index a document so real document bookmarks + 10 flashcards work cleanly
+    up = client.post(
+        "/api/documents/upload",
+        headers=headers1,
+        files=[("files", ("fc_notes.md", b"# Core Topics\nFAISS vector index with BM25 and RRF fusion for hybrid citations.\n", "text/markdown"))],
+    )
+    assert up.status_code == 200
+    doc_id = up.json()["uploaded"][0]["id"]
+    _wait_for_docs_ready(client, headers1, [doc_id])
+
+    # Create 10 flashcards in Deck A + 2 cards for user2 to check skipped/partial completion
+    created_cards = []
+    for i in range(1, 11):
+        res = client.post(
+            "/api/flashcards",
+            headers=headers1,
+            json={
+                "deck_name": "Neural Revision",
+                "topic": f"Concept {i}",
+                "difficulty": "medium",
+                "front": f"Front Question {i}?",
+                "back": f"Back Answer {i}!",
+                "document_id": doc_id,
+                "source_page": 1,
+            },
+        )
+        assert res.status_code == 200
+        created_cards.append(res.json())
+
+    # Review only 2 of 4 cards for user2 -> skipped cards not counted (50%)
+    u2_cards = []
+    for j in range(1, 5):
+        r2 = client.post(
+            "/api/flashcards",
+            headers=headers2,
+            json={"deck_name": "U2 Deck", "topic": "T", "front": f"U2 Q{j}", "back": f"U2 A{j}"},
+        )
+        assert r2.status_code == 200
+        u2_cards.append(r2.json())
+    for c in u2_cards[:2]:
+        cp = client.post(f"/api/flashcards/{c['id']}/session-complete", headers=headers2, json={"review_session_id": "sess-u2"})
+        assert cp.status_code == 200 and cp.json()["recorded"] is True
+    ov2 = client.get("/api/analytics/overview", headers=headers2).json()
+    assert ov2["counts"]["flashcards"] == 4
+    assert ov2["counts"]["unique_flashcards_reviewed"] == 2
+    assert ov2["review_completion_pct"] == 50.0
+    assert ov2["flashcard_retention_pct"] is None
+
+    # User1 isolation: user2 cannot complete-review or bookmark user1's card
+    assert client.post(
+        f"/api/flashcards/{created_cards[0]['id']}/session-complete",
+        headers=headers2,
+        json={"review_session_id": "intrude"},
+    ).status_code == 404
+
+    # User1 completes all 10 cards in session A (including repeated duplicate flip on card 3)
+    for c in created_cards:
+        ok = client.post(
+            f"/api/flashcards/{c['id']}/session-complete",
+            headers=headers1,
+            json={"review_session_id": "session-a"},
+        )
+        assert ok.status_code == 200 and ok.json()["recorded"] is True
+    dup = client.post(
+        f"/api/flashcards/{created_cards[2]['id']}/session-complete",
+        headers=headers1,
+        json={"review_session_id": "session-a"},
+    )
+    assert dup.status_code == 200 and dup.json()["recorded"] is False and dup.json()["duplicate"] is True
+
+    ov1 = client.get("/api/analytics/overview", headers=headers1).json()
+    assert ov1["counts"]["flashcards"] == 10
+    assert ov1["counts"]["unique_flashcards_reviewed"] == 10
+    assert ov1["counts"]["flashcard_reviews"] == 10
+    assert ov1["counts"]["rated_flashcard_reviews"] == 0
+    assert ov1["review_completion_pct"] == 100.0
+    assert ov1["flashcard_retention_pct"] is None
+    assert ov1["deck_completion"][0]["deck_name"] == "Neural Revision"
+    assert ov1["deck_completion"][0]["completion_pct"] == 100.0
+
+    # New session records legitimate additional review without changing SM-2 ease/interval or unique count
+    s_b = client.post(
+        f"/api/flashcards/{created_cards[0]['id']}/session-complete",
+        headers=headers1,
+        json={"review_session_id": "session-b"},
+    )
+    assert s_b.status_code == 200 and s_b.json()["recorded"] is True
+    ov1_b = client.get("/api/analytics/overview", headers=headers1).json()
+    assert ov1_b["counts"]["flashcard_reviews"] == 11
+    assert ov1_b["counts"]["unique_flashcards_reviewed"] == 10
+
+    listed = client.get("/api/flashcards?deck_name=Neural+Revision", headers=headers1).json()["items"]
+    assert all(c["ease_factor"] == 2.5 and c["repetitions"] == 0 for c in listed)
+
+    # Bookmark synchronization & duplicate bookmark prevention
+    bm_patch = client.patch(
+        f"/api/flashcards/{created_cards[0]['id']}",
+        headers=headers1,
+        json={"is_bookmarked": True},
+    )
+    assert bm_patch.status_code == 200 and bm_patch.json()["is_bookmarked"] is True
+    bm_only = client.get("/api/flashcards?bookmarked_only=true", headers=headers1).json()["items"]
+    assert len(bm_only) == 1 and bm_only[0]["id"] == created_cards[0]["id"]
+
+    doc_bm1 = client.post(
+        "/api/bookmarks",
+        headers=headers1,
+        json={"document_id": doc_id, "page_number": 1, "title": "Core Topics p1", "excerpt": "FAISS vector index"},
+    )
+    assert doc_bm1.status_code == 200
+    doc_bm_dup = client.post(
+        "/api/bookmarks",
+        headers=headers1,
+        json={"document_id": doc_id, "page_number": 1, "title": "Core Topics p1", "excerpt": "FAISS vector index"},
+    )
+    assert doc_bm_dup.status_code == 200 and doc_bm_dup.json()["id"] == doc_bm1.json()["id"]
+    assert len(client.get("/api/bookmarks", headers=headers1).json()["items"]) == 1
+
+
+
 

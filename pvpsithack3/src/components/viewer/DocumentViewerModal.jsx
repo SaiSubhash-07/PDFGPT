@@ -79,16 +79,21 @@ export function DocumentViewerModal({ documentId, initialPage = 1, highlightSnip
 
   const handleBookmarkPage = async () => {
     const pageObj = pages.find((p) => p.page_number === currentPage);
-    await apiRequest('/bookmarks', {
-      method: 'POST',
-      body: JSON.stringify({
-        document_id: documentId,
-        page_number: currentPage,
-        title: `${docInfo?.title || 'Document'} — Page ${currentPage}`,
-        excerpt: (selectedText || pageObj?.text || '').slice(0, 350),
-      }),
-    });
-    setBookmarkMsg('Bookmarked!');
+    try {
+      await apiRequest('/bookmarks', {
+        method: 'POST',
+        body: JSON.stringify({
+          document_id: documentId,
+          page_number: currentPage,
+          title: `${docInfo?.title || 'Document'} — Page ${currentPage}`,
+          excerpt: (selectedText || pageObj?.text || '').slice(0, 350),
+        }),
+      });
+      setBookmarkMsg('Bookmarked!');
+      window.dispatchEvent(new CustomEvent('pdfgpt:bookmarks-changed'));
+    } catch (err) {
+      setBookmarkMsg(err?.message || 'Bookmark failed');
+    }
     setTimeout(() => setBookmarkMsg(''), 2000);
   };
 

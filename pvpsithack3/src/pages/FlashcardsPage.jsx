@@ -13,6 +13,13 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiRequest } from '../api/client';
+
+function createReviewSessionId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `fc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
 import { useTheme } from '../context/ThemeContext';
 import { EmptyState } from '../components/common/SkeletonLoader';
 import { SpatialQuantityControl } from '../components/spatial/SpatialPrimitives';
@@ -41,11 +48,28 @@ export function FlashcardsPage() {
   const [editing, setEditing] = useState(false);
   const [editFront, setEditFront] = useState('');
   const [editBack, setEditBack] = useState('');
+  const [actionError, setActionError] = useState('');
 
   const cardsLengthRef = useRef(0);
   cardsLengthRef.current = cards.length;
+  const reviewSessionIdRef = useRef(createReviewSessionId());
+  const reviewedInSessionRef = useRef(new Set());
+  const inFlightReviewsRef = useRef(new Set());
+  const flippedCardIdRef = useRef(null);
+  const isMountedRef = useRef(true);
 
-  const loadFlashcards = useCallback(async () => {
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    flippedCardIdRef.current = flippedCardId;
+  }, [flippedCardId]);
+
+  const loadFlashcards = useCallback(async ({ preservePosition = false } = {}) => {
     const qs = new URLSearchParams();
     if (selectedDeck) qs.set('deck_name', selectedDeck);
     if (dueOnly) qs.set('due_only', 'true');
@@ -56,21 +80,93 @@ export function FlashcardsPage() {
     setCards(fRes.items || []);
     setDecks(fRes.decks || []);
     setDocuments(dRes.items || []);
-    setCurrentIndex(0);
-    setFlippedCardId(null);
+    if (!preservePosition) {
+      setCurrentIndex(0);
+      setFlippedCardId(null);
+    }
   }, [selectedDeck, dueOnly]);
 
   useEffect(() => {
-    loadFlashcards().catch(() => {});
+    loadFlashcards().catch((err) => {
+      if (isMountedRef.current) setActionError(err?.message || 'Failed to load flashcards.');
+    });
   }, [loadFlashcards]);
+
+  useEffect(() => {
+    const onBookmarksChanged = (evt) => {
+      const removedCardId = evt?.detail?.unbookmarkedFlashcardId;
+      if (removedCardId) {
+        setCards((prev) => prev.map((c) => (c.id === removedCardId ? { ...c, is_bookmarked: false } : c)));
+      }
+    };
+    window.addEventListener('pdfgpt:bookmarks-changed', onBookmarksChanged);
+    return () => window.removeEventListener('pdfgpt:bookmarks-changed', onBookmarksChanged);
+  }, []);
 
   const safeIndex = cards.length ? Math.min(currentIndex, cards.length - 1) : 0;
   const activeCard = cards[safeIndex] || null;
   const isCardFlipped = Boolean(activeCard && flippedCardId === activeCard.id);
+
+  const recordCardReviewCompletion = useCallback(async (card) => {
+    if (!card?.id) return;
+    const sessionId = reviewSessionIdRef.current;
+    if (reviewedInSessionRef.current.has(card.id) || inFlightReviewsRef.current.has(card.id)) {
+      return;
+    }
+
+    inFlightReviewsRef.current.add(card.id);
+    const retryDelays = [0, 450, 1100];
+    let saved = false;
+    try {
+      for (let i = 0; i < retryDelays.length; i += 1) {
+        if (retryDelays[i] > 0) {
+          await new Promise((r) => setTimeout(r, retryDelays[i]));
+        }
+        try {
+          const res = await apiRequest(`/flashcards/${card.id}/session-complete`, {
+            method: 'POST',
+            body: JSON.stringify({ review_session_id: sessionId }),
+            retries: 0,
+          });
+          if (reviewSessionIdRef.current === sessionId) {
+            reviewedInSessionRef.current.add(card.id);
+          }
+          if (isMountedRef.current && res?.reviewed_at) {
+            setCards((prev) =>
+              prev.map((c) => (c.id === card.id ? { ...c, last_reviewed_at: res.reviewed_at } : c))
+            );
+          }
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('pdfgpt:flashcard-reviewed', { detail: res }));
+          }
+          saved = true;
+          break;
+        } catch (err) {
+          const isTransient = Boolean(!err?.status || err.status >= 500 || err?.isNetworkError);
+          if (!isTransient || i === retryDelays.length - 1) {
+            break;
+          }
+        }
+      }
+      if (!saved && isMountedRef.current) {
+        // Leave card unmarked in session so a future flip can retry without claiming completion
+        reviewedInSessionRef.current.delete(card.id);
+      }
+    } finally {
+      inFlightReviewsRef.current.delete(card.id);
+    }
+  }, []);
+
   const toggleFlip = useCallback(() => {
     if (!activeCard) return;
-    setFlippedCardId((prev) => (prev === activeCard.id ? null : activeCard.id));
-  }, [activeCard]);
+    const currentlyFlipped = flippedCardIdRef.current === activeCard.id;
+    const willRevealAnswer = !currentlyFlipped;
+    flippedCardIdRef.current = willRevealAnswer ? activeCard.id : null;
+    setFlippedCardId(flippedCardIdRef.current);
+    if (willRevealAnswer) {
+      void recordCardReviewCompletion(activeCard);
+    }
+  }, [activeCard, recordCardReviewCompletion]);
   const disableFlipAnim = graphicsQuality === 'essential' || Boolean(prefersReducedMotion);
   const isFirstCard = safeIndex <= 0;
   const isLastCard = safeIndex >= cards.length - 1;
@@ -139,6 +235,7 @@ export function FlashcardsPage() {
 
   const handleGenerate = async () => {
     setGenerating(true);
+    setActionError('');
     try {
       await apiRequest('/flashcards/generate', {
         method: 'POST',
@@ -148,7 +245,11 @@ export function FlashcardsPage() {
           deck_name: genDeckName || 'Workshop Revision',
         }),
       });
+      reviewSessionIdRef.current = createReviewSessionId();
+      reviewedInSessionRef.current.clear();
       await loadFlashcards();
+    } catch (err) {
+      setActionError(err?.message || 'Failed to generate flashcards.');
     } finally {
       setGenerating(false);
     }
@@ -156,24 +257,38 @@ export function FlashcardsPage() {
 
   const handleBookmark = async () => {
     if (!activeCard) return;
-    const updated = await apiRequest(`/flashcards/${activeCard.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ is_bookmarked: !activeCard.is_bookmarked }),
-    });
-    setCards((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    setActionError('');
+    try {
+      const updated = await apiRequest(`/flashcards/${activeCard.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_bookmarked: !activeCard.is_bookmarked }),
+      });
+      setCards((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      window.dispatchEvent(new CustomEvent('pdfgpt:bookmarks-changed', { detail: { card: updated } }));
+    } catch (err) {
+      setActionError(err?.message || 'Failed to update flashcard bookmark.');
+    }
   };
 
   const handleSaveEdit = async () => {
     if (!activeCard) return;
-    const updated = await apiRequest(`/flashcards/${activeCard.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ front: editFront, back: editBack }),
-    });
-    setCards((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-    setEditing(false);
+    setActionError('');
+    try {
+      const updated = await apiRequest(`/flashcards/${activeCard.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ front: editFront, back: editBack }),
+      });
+      setCards((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      setEditing(false);
+    } catch (err) {
+      setActionError(err?.message || 'Failed to save flashcard edits.');
+    }
   };
 
   const handleShuffle = () => {
+    reviewSessionIdRef.current = createReviewSessionId();
+    reviewedInSessionRef.current.clear();
+    flippedCardIdRef.current = null;
     setCards((prev) => [...prev].sort(() => Math.random() - 0.5));
     setDirection(1);
     setCurrentIndex(0);
@@ -181,8 +296,14 @@ export function FlashcardsPage() {
   };
 
   const handleDelete = async (id) => {
-    await apiRequest(`/flashcards/${id}`, { method: 'DELETE' });
-    loadFlashcards();
+    setActionError('');
+    try {
+      await apiRequest(`/flashcards/${id}`, { method: 'DELETE' });
+      await loadFlashcards();
+      window.dispatchEvent(new CustomEvent('pdfgpt:flashcard-reviewed'));
+    } catch (err) {
+      setActionError(err?.message || 'Failed to delete flashcard.');
+    }
   };
 
   const slideVariants = {
@@ -251,6 +372,12 @@ export function FlashcardsPage() {
       <div className="grid lg:grid-cols-3 gap-6">
         {/* 3D Flip Study Stage */}
         <div className="lg:col-span-2 space-y-4">
+          {actionError && (
+            <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+              <span>{actionError}</span>
+              <button type="button" onClick={() => setActionError('')} className="underline cursor-pointer">Dismiss</button>
+            </div>
+          )}
           {!activeCard ? (
             <EmptyState
               icon={Layers}
@@ -273,6 +400,7 @@ export function FlashcardsPage() {
                       type="button"
                       onClick={handleBookmark}
                       aria-label="Bookmark flashcard"
+                      aria-pressed={Boolean(activeCard.is_bookmarked)}
                       className={`cursor-pointer ${activeCard.is_bookmarked ? 'text-amber-500' : 'text-[var(--ink-secondary)] hover:text-amber-500'}`}
                     >
                       <Bookmark className="w-4 h-4" />

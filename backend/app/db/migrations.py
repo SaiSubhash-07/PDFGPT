@@ -38,6 +38,13 @@ MIGRATIONS = [
             "CREATE INDEX IF NOT EXISTS ix_jobs_status_retry ON ingestion_jobs (status, next_retry_at);",
         ],
     ),
+    (
+        5,
+        "flashcard_session_reviews",
+        [
+            "CREATE INDEX IF NOT EXISTS ix_fc_session_user_card ON flashcard_session_reviews (user_id, flashcard_id);",
+        ],
+    ),
 ]
 
 

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { Bookmark, Database, Eye, History, Save, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Bookmark, Database, Eye, History, Layers, Save, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -11,37 +12,80 @@ import { GlassInput, GlassSelect } from '../components/liquid/LiquidGlassSurface
 import { LiquidWaveButton } from '../components/liquid/LiquidWaveButton';
 
 export function BookmarksPage() {
+  const navigate = useNavigate();
   const [items, setItems] = useState([]);
+  const [flashcardItems, setFlashcardItems] = useState([]);
   const [viewer, setViewer] = useState(null);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const load = async () => {
-    const res = await apiRequest('/bookmarks');
-    setItems(res.items || []);
-  };
-
-  useEffect(() => {
-    load().catch(() => {});
+  const load = useCallback(async () => {
+    setErrorMsg('');
+    try {
+      const [docRes, fcRes] = await Promise.all([
+        apiRequest('/bookmarks'),
+        apiRequest('/flashcards?bookmarked_only=true'),
+      ]);
+      setItems(docRes.items || []);
+      setFlashcardItems(fcRes.items || []);
+    } catch (err) {
+      setErrorMsg(err?.message || 'Failed to load saved bookmarks.');
+    }
   }, []);
 
-  const handleDelete = async (id) => {
-    await apiRequest(`/bookmarks/${id}`, { method: 'DELETE' });
-    load();
+  useEffect(() => {
+    void load();
+    const onChanged = () => void load();
+    window.addEventListener('pdfgpt:bookmarks-changed', onChanged);
+    return () => window.removeEventListener('pdfgpt:bookmarks-changed', onChanged);
+  }, [load]);
+
+  const handleDeleteDocumentBookmark = async (id) => {
+    setErrorMsg('');
+    try {
+      await apiRequest(`/bookmarks/${id}`, { method: 'DELETE' });
+      setItems((prev) => prev.filter((b) => b.id !== id));
+      window.dispatchEvent(new CustomEvent('pdfgpt:bookmarks-changed', { detail: { removedBookmarkId: id } }));
+    } catch (err) {
+      setErrorMsg(err?.message || 'Failed to delete document bookmark.');
+    }
+  };
+
+  const handleDeleteFlashcardBookmark = async (cardId) => {
+    setErrorMsg('');
+    try {
+      await apiRequest(`/flashcards/${cardId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_bookmarked: false }),
+      });
+      setFlashcardItems((prev) => prev.filter((c) => c.id !== cardId));
+      window.dispatchEvent(
+        new CustomEvent('pdfgpt:bookmarks-changed', { detail: { unbookmarkedFlashcardId: cardId } })
+      );
+    } catch (err) {
+      setErrorMsg(err?.message || 'Failed to remove flashcard bookmark.');
+    }
   };
 
   return (
     <div className="space-y-5">
       <StudioHero
-        badge="Saved Page Excerpts"
+        badge="Saved Page Excerpts & Flashcards"
         title="Saved Bookmarks"
-        description="Jump directly back to important document pages and highlighted excerpts."
+        description="Jump directly back to important document pages, highlighted excerpts, and bookmarked flashcards."
         illustration="documents"
         compact
       />
-      {items.length === 0 ? (
+      {errorMsg && (
+        <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+          <span>{errorMsg}</span>
+          <button type="button" onClick={() => setErrorMsg('')} className="underline cursor-pointer">Dismiss</button>
+        </div>
+      )}
+      {items.length === 0 && flashcardItems.length === 0 ? (
         <EmptyState
           icon={Bookmark}
           title="No bookmarks yet"
-          description="Open any document in the viewer and click Bookmark to save key pages."
+          description="Open any document in the viewer or click Bookmark on any flashcard to save key items here."
         />
       ) : (
         <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -62,7 +106,40 @@ export function BookmarksPage() {
                 >
                   <Eye className="w-3.5 h-3.5" /> Open Page
                 </button>
-                <button type="button" onClick={() => handleDelete(b.id)} className="text-[var(--ink-secondary)] hover:text-rose-600 cursor-pointer">
+                <button
+                  type="button"
+                  aria-label="Remove document bookmark"
+                  onClick={() => handleDeleteDocumentBookmark(b.id)}
+                  className="text-[var(--ink-secondary)] hover:text-rose-600 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            </DepthSurface>
+          ))}
+          {flashcardItems.map((fc) => (
+            <DepthSurface key={`fc-${fc.id}`} level={2} className="p-4 space-y-3 flex flex-col justify-between">
+              <div className="space-y-1.5">
+                <div className="text-xs text-[#D95732] font-semibold tabular-nums">
+                  Flashcard • {fc.deck_name}{fc.source_page ? ` • Page ${fc.source_page}` : ''}
+                </div>
+                <div className="font-semibold text-sm text-[var(--ink)]">{fc.front}</div>
+                {fc.back && <p className="text-xs text-[var(--ink-secondary)] line-clamp-3">{fc.back}</p>}
+              </div>
+              <div className="flex items-center justify-between pt-2 border-t border-[var(--border-neutral)]">
+                <button
+                  type="button"
+                  onClick={() => navigate('/flashcards')}
+                  className="px-3 py-1.5 rounded-xl bg-[#E8D8CA]/75 dark:bg-[#2D2923] text-[#D95732] border border-[#D95732]/30 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" /> Open Flashcards
+                </button>
+                <button
+                  type="button"
+                  aria-label="Remove flashcard bookmark"
+                  onClick={() => handleDeleteFlashcardBookmark(fc.id)}
+                  className="text-[var(--ink-secondary)] hover:text-rose-600 cursor-pointer"
+                >
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>

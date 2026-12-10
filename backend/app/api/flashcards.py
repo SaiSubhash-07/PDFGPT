@@ -2,11 +2,12 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import check_and_increment_ai_quota, get_current_user
 from app.db.database import get_db
-from app.db.models import Flashcard, FlashcardReview, User, UserProgress
+from app.db.models import Flashcard, FlashcardReview, FlashcardSessionReview, User, UserProgress
 from app.services.agents import generate_flashcards_for_documents
 
 router = APIRouter(prefix="/api/flashcards", tags=["Flashcards & Spaced Repetition"])
@@ -40,6 +41,10 @@ class FlashcardUpdate(BaseModel):
 class FlashcardReviewRequest(BaseModel):
     # SM-2 quality rating: 1=Again, 3=Hard, 4=Good, 5=Easy
     quality_rating: int = Field(..., ge=1, le=5)
+
+
+class FlashcardSessionCompleteRequest(BaseModel):
+    review_session_id: str = Field(..., min_length=4, max_length=64)
 
 
 def _serialize_card(c: Flashcard) -> dict:
@@ -232,6 +237,88 @@ def review_flashcard(
     db.commit()
     db.refresh(card)
     return _serialize_card(card)
+
+
+@router.post("/{card_id}/session-complete")
+def complete_flashcard_review_session(
+    card_id: str,
+    payload: FlashcardSessionCompleteRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Records passive flip-to-answer review completion for a study session without fabricating
+    SM-2 quality ratings, ease-factor adjustments, or retention accuracy. Idempotent per session.
+    """
+    card = db.query(Flashcard).filter(Flashcard.id == card_id, Flashcard.user_id == current_user.id).first()
+    if not card:
+        raise HTTPException(status_code=404, detail="Flashcard not found.")
+
+    session_id = payload.review_session_id.strip()
+    existing = (
+        db.query(FlashcardSessionReview)
+        .filter(
+            FlashcardSessionReview.user_id == current_user.id,
+            FlashcardSessionReview.flashcard_id == card.id,
+            FlashcardSessionReview.review_session_id == session_id,
+        )
+        .first()
+    )
+    if existing:
+        return {
+            "recorded": False,
+            "duplicate": True,
+            "flashcard_id": card.id,
+            "deck_name": card.deck_name,
+            "review_session_id": session_id,
+            "reviewed_at": existing.reviewed_at.isoformat() if existing.reviewed_at else None,
+        }
+
+    now = datetime.now(timezone.utc)
+    rec = FlashcardSessionReview(
+        user_id=current_user.id,
+        flashcard_id=card.id,
+        deck_name=card.deck_name,
+        review_session_id=session_id,
+        reviewed_at=now,
+    )
+    db.add(rec)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return {
+            "recorded": False,
+            "duplicate": True,
+            "flashcard_id": card.id,
+            "deck_name": card.deck_name,
+            "review_session_id": session_id,
+            "reviewed_at": now.isoformat(),
+        }
+
+    card.last_reviewed_at = now
+    today = now.strftime("%Y-%m-%d")
+    prog = (
+        db.query(UserProgress)
+        .filter(UserProgress.user_id == current_user.id, UserProgress.activity_date == today)
+        .first()
+    )
+    if not prog:
+        prog = UserProgress(user_id=current_user.id, activity_date=today, flashcards_reviewed=1, study_minutes=1)
+        db.add(prog)
+    else:
+        prog.flashcards_reviewed += 1
+        prog.study_minutes += 1
+
+    db.commit()
+    return {
+        "recorded": True,
+        "duplicate": False,
+        "flashcard_id": card.id,
+        "deck_name": card.deck_name,
+        "review_session_id": session_id,
+        "reviewed_at": now.isoformat(),
+    }
 
 
 @router.delete("/{card_id}")

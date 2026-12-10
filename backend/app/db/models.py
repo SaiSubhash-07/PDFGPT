@@ -299,6 +299,7 @@ class Flashcard(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     reviews = relationship("FlashcardReview", back_populates="flashcard", cascade="all, delete-orphan")
+    session_reviews = relationship("FlashcardSessionReview", back_populates="flashcard", cascade="all, delete-orphan")
 
 
 class FlashcardReview(Base):
@@ -312,6 +313,23 @@ class FlashcardReview(Base):
     reviewed_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     flashcard = relationship("Flashcard", back_populates="reviews")
+
+
+class FlashcardSessionReview(Base):
+    __tablename__ = "flashcard_session_reviews"
+    __table_args__ = (
+        UniqueConstraint("user_id", "flashcard_id", "review_session_id", name="uq_fc_session_card"),
+        Index("ix_fc_session_user_card", "user_id", "flashcard_id"),
+    )
+
+    id = Column(String(36), primary_key=True, default=new_id)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    flashcard_id = Column(String(36), ForeignKey("flashcards.id", ondelete="CASCADE"), nullable=False, index=True)
+    deck_name = Column(String(120), default="General Deck", nullable=False)
+    review_session_id = Column(String(64), nullable=False, index=True)
+    reviewed_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    flashcard = relationship("Flashcard", back_populates="session_reviews")
 
 
 class LearningTopic(Base):

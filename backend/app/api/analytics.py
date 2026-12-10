@@ -12,6 +12,7 @@ from app.db.models import (
     Document,
     Flashcard,
     FlashcardReview,
+    FlashcardSessionReview,
     LearningTopic,
     Message,
     Notebook,
@@ -91,19 +92,58 @@ def analytics_overview(current_user: User = Depends(get_current_user), db: Sessi
         for t in sorted(assessed_topics, key=lambda x: x.mastery_score)[:12]
     ]
 
-    # Flashcard retention
+    # Flashcard review completion & assessed SM-2 retention (kept strictly separate)
     cards = db.query(Flashcard).filter(Flashcard.user_id == current_user.id).all()
-    reviews = db.query(FlashcardReview).filter(FlashcardReview.user_id == current_user.id).all()
+    rated_reviews = db.query(FlashcardReview).filter(FlashcardReview.user_id == current_user.id).all()
+    session_reviews = db.query(FlashcardSessionReview).filter(FlashcardSessionReview.user_id == current_user.id).all()
     now = datetime.now(timezone.utc)
-    due_cards = sum(
-        1
-        for c in cards
-        if (c.next_review_at.replace(tzinfo=timezone.utc) if c.next_review_at and c.next_review_at.tzinfo is None else c.next_review_at)
-        <= now
+
+    def _is_due_card(card_obj: Flashcard) -> bool:
+        nr = card_obj.next_review_at
+        if not nr:
+            return False
+        if nr.tzinfo is None:
+            nr = nr.replace(tzinfo=timezone.utc)
+        return nr <= now
+
+    due_cards = sum(1 for c in cards if _is_due_card(c))
+    card_ids = {c.id for c in cards}
+    reviewed_card_ids = (
+        {r.flashcard_id for r in session_reviews if r.flashcard_id in card_ids}
+        | {r.flashcard_id for r in rated_reviews if r.flashcard_id in card_ids}
     )
+    total_flashcard_reviews = len(session_reviews) + len(rated_reviews)
+    unique_flashcards_reviewed = len(reviewed_card_ids)
+    review_completion_pct = (
+        round((unique_flashcards_reviewed / len(cards)) * 100.0, 1)
+        if cards
+        else 0.0
+    )
+
+    deck_groups = {}
+    for c in cards:
+        grp = deck_groups.setdefault(c.deck_name, {"total": 0, "reviewed": 0, "due": 0})
+        grp["total"] += 1
+        if c.id in reviewed_card_ids:
+            grp["reviewed"] += 1
+        if _is_due_card(c):
+            grp["due"] += 1
+
+    deck_completion = [
+        {
+            "deck_name": dname,
+            "total_cards": stats["total"],
+            "reviewed_cards": stats["reviewed"],
+            "due_cards": stats["due"],
+            "completion_pct": round((stats["reviewed"] / stats["total"]) * 100.0, 1) if stats["total"] else 0.0,
+        }
+        for dname, stats in sorted(deck_groups.items())
+    ]
+
+    # Assessed recall retention only from actual SM-2 rated reviews (never fabricated from passive flips)
     retention_rate = (
-        round((sum(1 for r in reviews if r.is_correct) / len(reviews)) * 100.0, 1)
-        if reviews
+        round((sum(1 for r in rated_reviews if r.is_correct) / len(rated_reviews)) * 100.0, 1)
+        if rated_reviews
         else None
     )
 
@@ -154,7 +194,9 @@ def analytics_overview(current_user: User = Depends(get_current_user), db: Sessi
             "quiz_attempts": len(attempts),
             "flashcards": len(cards),
             "due_flashcards": due_cards,
-            "flashcard_reviews": len(reviews),
+            "flashcard_reviews": total_flashcard_reviews,
+            "unique_flashcards_reviewed": unique_flashcards_reviewed,
+            "rated_flashcard_reviews": len(rated_reviews),
             "topics_tracked": len(topics),
         },
         "streak_days": current_user.streak_days,
@@ -163,6 +205,8 @@ def analytics_overview(current_user: User = Depends(get_current_user), db: Sessi
         "goal_completion_pct": goal_completion_pct,
         "avg_quiz_score": avg_quiz_score,
         "flashcard_retention_pct": retention_rate,
+        "review_completion_pct": review_completion_pct,
+        "deck_completion": deck_completion,
         "weak_topics": weak_topics,
         "strong_topics": strong_topics,
         "topic_performance": topic_performance,
