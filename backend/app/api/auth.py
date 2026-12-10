@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.logging_config import mask_email
 from app.core.rate_limit import limiter
 from app.core.security import (
     create_access_token,
@@ -67,7 +68,7 @@ def _send_reset_email(recipient_email: str, reset_url: str) -> bool:
     """
     settings = get_settings()
     if not settings.SMTP_HOST.strip():
-        logger.info("Password reset requested for %s; SMTP_HOST is not configured.", recipient_email)
+        logger.info("Password reset requested for %s; SMTP_HOST is not configured.", mask_email(recipient_email))
         return False
 
     msg = EmailMessage()
@@ -131,14 +132,51 @@ def _update_streak(user: User) -> None:
     user.last_active_date = today
 
 
+def _log_auth_activity(
+    event_type: str,
+    *,
+    user_id: Optional[str],
+    email: str,
+    level: int = logging.INFO,
+    reason: Optional[str] = None,
+) -> None:
+    """
+    Emits structured single-line auth telemetry directly to stdout (Render Dashboard Logs).
+    Never logs passwords, hashes, JWT tokens, API keys, or private documents.
+    """
+    payload = {
+        "event": event_type,
+        "user_id": user_id or "none",
+        "email": mask_email(email),
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if reason:
+        payload["reason"] = reason
+    logger.log(level, "AUTH_ACTIVITY %s", json.dumps(payload, sort_keys=True))
+
+
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 @limiter.limit(lambda: get_settings().RATE_LIMIT_AUTH)
 def register(request: Request, payload: RegisterRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
     if "@" not in email or "." not in email.split("@")[-1]:
+        _log_auth_activity(
+            "USER_REGISTER_FAILED",
+            user_id=None,
+            email=email,
+            level=logging.WARNING,
+            reason="invalid_email",
+        )
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
     existing = db.query(User).filter(User.email == email).first()
     if existing:
+        _log_auth_activity(
+            "USER_REGISTER_FAILED",
+            user_id=existing.id,
+            email=email,
+            level=logging.WARNING,
+            reason="duplicate_email",
+        )
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
     level = payload.knowledge_level if payload.knowledge_level in {"beginner", "intermediate", "advanced"} else "intermediate"
@@ -166,6 +204,7 @@ def register(request: Request, payload: RegisterRequest, db: Session = Depends(g
     db.refresh(user)
 
     token = create_access_token(user.id, user.email, token_version=user.token_version)
+    _log_auth_activity("USER_REGISTERED", user_id=user.id, email=user.email, level=logging.INFO)
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
 
 
@@ -175,12 +214,20 @@ def login(request: Request, payload: LoginRequest, db: Session = Depends(get_db)
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
     if not user or not verify_password(payload.password, user.password_hash):
+        _log_auth_activity(
+            "USER_LOGIN_FAILED",
+            user_id=user.id if user else None,
+            email=email,
+            level=logging.WARNING,
+            reason="invalid_credentials",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
 
     _update_streak(user)
     db.commit()
     db.refresh(user)
     token = create_access_token(user.id, user.email, token_version=user.token_version)
+    _log_auth_activity("USER_LOGIN_SUCCESS", user_id=user.id, email=user.email, level=logging.INFO)
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
 
 
@@ -221,9 +268,9 @@ def forgot_password(request: Request, payload: ForgotPasswordRequest, db: Sessio
     try:
         delivered = _send_reset_email(user.email, reset_url)
     except Exception as exc:
-        logger.warning("Password reset email delivery error for %s: %s", user.email, exc)
+        logger.warning("Password reset email delivery error for %s: %s", mask_email(user.email), exc)
     if not delivered:
-        logger.info("Password reset token generated for %s (external SMTP email not delivered).", user.email)
+        logger.info("Password reset token generated for %s (external SMTP email not delivered).", mask_email(user.email))
 
     return {"message": generic_msg, "email_configured": bool(settings.SMTP_HOST.strip())}
 

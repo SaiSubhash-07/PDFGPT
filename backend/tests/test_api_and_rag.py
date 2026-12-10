@@ -950,5 +950,79 @@ def test_flashcard_session_tracking_analytics_and_bookmark_sync(client):
     assert len(client.get("/api/bookmarks", headers=headers1).json()["items"]) == 1
 
 
+def test_auth_activity_logging_masks_emails_and_excludes_secrets(client, caplog):
+    import json
+    import logging
+    from app.core.logging_config import StructuredFormatter, mask_email
+
+    assert mask_email("alice.student@example.com") == "a***t@example.com"
+    assert mask_email("jo@x.org") == "j***@x.org"
+    assert mask_email("not-an-email") == "***"
+
+    # Formatter redaction defense-in-depth
+    fmt = StructuredFormatter()
+    redacted = fmt.format(
+        logging.LogRecord("app.test", logging.INFO, "", 0, "leak gsk_secret12345 and eyJhbGciOi.eyJzdWIiOi.sig12345", (), None)
+    )
+    assert "gsk_secret12345" not in redacted
+    assert "eyJhbGciOi" not in redacted
+
+    caplog.set_level(logging.INFO, logger="app.api.auth")
+
+    raw_email = "alice.student@example.com"
+    secret_pw = "SuperSecretPass99!"
+
+    # 1. Registration -> INFO USER_REGISTERED with user_id, masked email, UTC timestamp
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": raw_email, "full_name": "Alice Student", "password": secret_pw},
+    )
+    assert reg.status_code == 201
+    reg_body = reg.json()
+    uid = reg_body["user"]["id"]
+    tok = reg_body["access_token"]
+
+    # 2. Successful login -> INFO USER_LOGIN_SUCCESS
+    login_ok = client.post(
+        "/api/auth/login",
+        json={"email": raw_email, "password": secret_pw},
+    )
+    assert login_ok.status_code == 200
+
+    # 3. Failed login & duplicate register -> WARNING without exposing credentials
+    wrong_pw = "WrongSecretPass77!"
+    assert client.post("/api/auth/login", json={"email": raw_email, "password": wrong_pw}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "nobody@example.com", "password": wrong_pw}).status_code == 401
+    assert (
+        client.post(
+            "/api/auth/register",
+            json={"email": raw_email, "full_name": "Dup", "password": secret_pw},
+        ).status_code
+        == 409
+    )
+
+    auth_records = [r for r in caplog.records if r.name == "app.api.auth" and "AUTH_ACTIVITY" in r.getMessage()]
+    events = [json.loads(r.getMessage().split("AUTH_ACTIVITY ", 1)[1]) for r in auth_records]
+
+    reg_evt = next(e for e in events if e["event"] == "USER_REGISTERED")
+    assert reg_evt["user_id"] == uid
+    assert reg_evt["email"] == "a***t@example.com"
+    assert reg_evt["timestamp_utc"].endswith("Z")
+
+    login_evt = next(e for e in events if e["event"] == "USER_LOGIN_SUCCESS")
+    assert login_evt["user_id"] == uid
+    assert login_evt["email"] == "a***t@example.com"
+    assert login_evt["timestamp_utc"].endswith("Z")
+
+    failed_logins = [e for e in events if e["event"] == "USER_LOGIN_FAILED"]
+    assert len(failed_logins) == 2
+    assert any(e["event"] == "USER_REGISTER_FAILED" and e["reason"] == "duplicate_email" for e in events)
+
+    full_log_blob = "\n".join(r.getMessage() for r in auth_records)
+    for sensitive in (raw_email, "nobody@example.com", secret_pw, wrong_pw, tok):
+        assert sensitive not in full_log_blob
+
+
+
 
 
