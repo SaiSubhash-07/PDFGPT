@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.logging_config import mask_email
+from app.core.logging_config import format_ist_timestamp, mask_email
 from app.core.rate_limit import limiter
 from app.core.security import (
     create_access_token,
@@ -132,27 +132,25 @@ def _update_streak(user: User) -> None:
     user.last_active_date = today
 
 
-def _log_auth_activity(
-    event_type: str,
-    *,
-    user_id: Optional[str],
-    email: str,
-    level: int = logging.INFO,
-    reason: Optional[str] = None,
-) -> None:
-    """
-    Emits structured single-line auth telemetry directly to stdout (Render Dashboard Logs).
-    Never logs passwords, hashes, JWT tokens, API keys, or private documents.
-    """
-    payload = {
-        "event": event_type,
-        "user_id": user_id or "none",
-        "email": mask_email(email),
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    if reason:
-        payload["reason"] = reason
-    logger.log(level, "AUTH_ACTIVITY %s", json.dumps(payload, sort_keys=True))
+def _log_auth_success(event_type: str, user: User) -> None:
+    """Logs successful registration/login in INFO format for Render Dashboard Logs."""
+    logger.info(
+        "%s | User: %s | User ID: %s | Time: %s",
+        event_type,
+        mask_email(user.email),
+        user.id,
+        format_ist_timestamp(),
+    )
+
+
+def _log_auth_failure(event_type: str, reason: str) -> None:
+    """Logs failed authentication/registration without exposing submitted credentials."""
+    logger.warning(
+        "%s | Time: %s | Reason: %s",
+        event_type,
+        format_ist_timestamp(),
+        reason,
+    )
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
@@ -160,23 +158,11 @@ def _log_auth_activity(
 def register(request: Request, payload: RegisterRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
     if "@" not in email or "." not in email.split("@")[-1]:
-        _log_auth_activity(
-            "USER_REGISTER_FAILED",
-            user_id=None,
-            email=email,
-            level=logging.WARNING,
-            reason="invalid_email",
-        )
+        _log_auth_failure("USER_REGISTER_FAILED", "Invalid email format")
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
     existing = db.query(User).filter(User.email == email).first()
     if existing:
-        _log_auth_activity(
-            "USER_REGISTER_FAILED",
-            user_id=existing.id,
-            email=email,
-            level=logging.WARNING,
-            reason="duplicate_email",
-        )
+        _log_auth_failure("USER_REGISTER_FAILED", "Email already registered")
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
     level = payload.knowledge_level if payload.knowledge_level in {"beginner", "intermediate", "advanced"} else "intermediate"
@@ -204,7 +190,7 @@ def register(request: Request, payload: RegisterRequest, db: Session = Depends(g
     db.refresh(user)
 
     token = create_access_token(user.id, user.email, token_version=user.token_version)
-    _log_auth_activity("USER_REGISTERED", user_id=user.id, email=user.email, level=logging.INFO)
+    _log_auth_success("USER_REGISTERED", user)
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
 
 
@@ -214,20 +200,14 @@ def login(request: Request, payload: LoginRequest, db: Session = Depends(get_db)
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
     if not user or not verify_password(payload.password, user.password_hash):
-        _log_auth_activity(
-            "USER_LOGIN_FAILED",
-            user_id=user.id if user else None,
-            email=email,
-            level=logging.WARNING,
-            reason="invalid_credentials",
-        )
+        _log_auth_failure("USER_LOGIN_FAILED", "Invalid credentials")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
 
     _update_streak(user)
     db.commit()
     db.refresh(user)
     token = create_access_token(user.id, user.email, token_version=user.token_version)
-    _log_auth_activity("USER_LOGIN_SUCCESS", user_id=user.id, email=user.email, level=logging.INFO)
+    _log_auth_success("USER_LOGIN_SUCCESS", user)
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
 
 
